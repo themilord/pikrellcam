@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # tab-width: 4
 
 # pkc-motion multicasts a motion_enable command to all PiKrellCams on a LAN

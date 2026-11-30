@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # tab-width: 4
 
 # Have this script running to receive alarm messages sent from PiKrellCams

@@ -3,7 +3,8 @@
 #
 # Usage: install.sh            build with DKMS and install, so that a kernel
 #                              update from apt rebuilds it (needs dkms and
-#                              linux-headers-rpi-v6)
+#                              the headers of the kernel flavour, e.g.
+#                              linux-headers-rpi-v6 on a Pi Zero / 1)
 #        install.sh --remove   remove it again (the in-tree module is used)
 #        install.sh --kernel VERSION
 #                              build and install for that kernel only, without
@@ -43,7 +44,7 @@ if [ "$1" = "--remove" ]; then
 	exit 0
 fi
 
-command -v dkms >/dev/null || { echo "apt install dkms linux-headers-rpi-v6" >&2; exit 1; }
+command -v dkms >/dev/null || { echo "apt install dkms linux-headers-$(uname -r | sed 's/.*+rpt-//')" >&2; exit 1; }
 
 # DKMS source tree: the vendored driver with the patch applied (a fixed copy,
 # so that dkms needs no patch step).

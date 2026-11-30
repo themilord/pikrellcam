@@ -120,15 +120,16 @@ function check_thumb
 		else
 			VIDEO=${BASE%.h264}.mp4
 		fi
-		echo "  Stray h264: $1  Will retry MP4Box and delete the h264." >> $LOG
+		echo "  Stray h264: $1  Will retry the mp4 conversion (ffmpeg) and delete the h264." >> $LOG
 		if [ "$TEST" != "test" ]
 		then
 			MEDIA_DIR=${DIR%%/videos}
-			if MP4Box -add $1 $DIR/$VIDEO
+			# Debian 13 has no gpac (MP4Box); the h264's own SPS timing gives the rate
+			if ffmpeg -nostdin -y -loglevel error -f h264 -i $1 -c copy $DIR/$VIDEO
 			then
- 				echo "    MP4Box run success.  Rerun fix_thumbs to generate thumbnails." >> $LOG
+ 				echo "    ffmpeg run success.  Rerun fix_thumbs to generate thumbnails." >> $LOG
 			else
-				echo "    MP4Box failed, video is not recovered." >> $LOG
+				echo "    ffmpeg failed, video is not recovered." >> $LOG
 			fi
 			rm $1
 		fi

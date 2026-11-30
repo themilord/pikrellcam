@@ -62,7 +62,10 @@ function servo_move_command(pan_tilt)
 
 function time_lapse_period()
 	{
-	$tl_status = "../../.pikrellcam/timelapse.status";
+	// pikrellcam's config dir next to its install dir (/home/pi/.pikrellcam).
+	// Not "../../.pikrellcam": with the install dir a symlink (the trixie image's
+	// /home/pi/pikrellcam -> PiKrellCam/pikrellcam) ".." follows the real path.
+	$tl_status = dirname(dirname(PIKRELLCAM)) . "/.pikrellcam/timelapse.status";
 	$f = fopen($tl_status, 'r');
 	$tl_period = 1;
 	if ($f)

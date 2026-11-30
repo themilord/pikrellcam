@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 # Listen for traffic on the PiKrellCam multicast group and print all lines.
 # Run this in a terminal for debugging multicast traffic.

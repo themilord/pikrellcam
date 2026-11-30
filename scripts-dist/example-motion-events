@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # tab-width: 4
 
 # This is an example on_motion_begin script that reads the file

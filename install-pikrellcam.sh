@@ -15,9 +15,23 @@ bad_install()
 	exit 1
 	}
 
-if [ ! -x $PWD/pikrellcam ]
+# This version runs on Raspberry Pi OS trixie (Debian 13) and later: libcamera,
+# the V4L2 encoders and a patched bcm2835-codec module for the motion vectors.
+# The MMAL version for the legacy camera stack (Buster and older) is upstream:
+# https://github.com/billw2/pikrellcam
+V=`cat /etc/debian_version`
+DEB_VERSION="${V%%.*}"
+if ! [ "$DEB_VERSION" -ge 13 ] 2>/dev/null
 then
-	bad_install "program pikrellcam"
+	echo "This PiKrellCam needs Raspberry Pi OS trixie (Debian 13) or later,"
+	echo "this system is Debian $V. For the legacy camera stack (Buster) use"
+	echo "    https://github.com/billw2/pikrellcam"
+	exit 1
+fi
+
+if [ ! -f $PWD/src/Makefile ]
+then
+	bad_install "src/Makefile"
 fi
 
 if [ ! -d $PWD/www ]
@@ -25,13 +39,13 @@ then
 	bad_install "directory www"
 fi
 
-sudo chown .www-data $PWD/www
+sudo chown :www-data $PWD/www
 sudo chmod 775 $PWD/www
 
 if [ ! -d media ]
 then
 	mkdir media media/archive media/videos media/thumbs media/stills
-	sudo chown .www-data media media/archive media/videos media/thumbs media/stills
+	sudo chown :www-data media media/archive media/videos media/thumbs media/stills
 	sudo chmod 775 media media/archive media/videos media/thumbs media/stills
 fi
 
@@ -61,7 +75,20 @@ else
 fi
 
 echo ""
-echo "For auto starting at boot, a PiKrellCam start command must be in rc.local."
+echo "Motion detection needs the motion vectors of the H.264 encoder, which only"
+echo "the patched bcm2835-codec kernel module gives (kernel/, built with DKMS, so"
+echo "kernel updates rebuild it). Without it PiKrellCam runs without motion."
+echo -n "Install the patched bcm2835-codec module? (yes/no, default yes): "
+read resp
+if [ "$resp" == "n" ] || [ "$resp" == "no" ]
+then
+	CODEC_MODULE=no
+else
+	CODEC_MODULE=yes
+fi
+
+echo ""
+echo "For auto starting at boot, a systemd service (pikrellcam.service) is installed."
 echo "If you don't start at boot, PiKrellCam can always be started and stopped"
 echo "from the web page."
 echo -n "Do you want PiKrellCam to be auto started at boot? (yes/no): "
@@ -110,41 +137,12 @@ echo "Starting PiKrellCam install..."
 
 # =============== apt install needed packages ===============
 #
-JESSIE=8
-STRETCH=9
-BUSTER=10
-
-V=`cat /etc/debian_version`
-#DEB_VERSION="${V:0:1}"
-# Strip all chars after decimal point
-DEB_VERSION="${V%.*}"
-
+# ffmpeg makes the mp4 files (Debian 13 has no gpac/MP4Box); libcamera-dev and
+# libjpeg62-turbo-dev to build pikrellcam; php-fpm is Debian's PHP (8.4 on trixie).
 PACKAGE_LIST=""
-
-if ((DEB_VERSION >= BUSTER))
-then
-	AV_PACKAGES="ffmpeg"
-	PHP_PACKAGES="php7.3 php7.3-common php7.3-fpm"
-elif ((DEB_VERSION >= STRETCH))
-then
-	AV_PACKAGES="libav-tools"
-	PHP_PACKAGES="php7.0 php7.0-common php7.0-fpm"
-else
-	AV_PACKAGES="libav-tools"
-	PHP_PACKAGES="php5 php5-common php5-fpm"
-fi
-
-for PACKAGE in $PHP_PACKAGES $AV_PACKAGES
-do
-	if ! dpkg -s $PACKAGE 2>/dev/null | grep Status | grep -q installed
-	then
-		PACKAGE_LIST="$PACKAGE_LIST $PACKAGE"
-	fi
-done
-
-for PACKAGE in gpac nginx bc \
-	sshpass mpack imagemagick apache2-utils libasound2 libasound2-dev \
-	libmp3lame0 libmp3lame-dev
+for PACKAGE in ffmpeg build-essential pkg-config libcamera-dev libjpeg62-turbo-dev \
+	php-fpm php-common nginx bc sshpass mpack imagemagick apache2-utils \
+	libasound2-dev libmp3lame-dev
 do
 	if ! dpkg -s $PACKAGE 2>/dev/null | grep Status | grep -q installed
 	then
@@ -163,15 +161,41 @@ else
 fi
 
 
-if ((DEB_VERSION < JESSIE))
+# =============== build pikrellcam ===============
+#
+echo "Building pikrellcam (make -C src)..."
+if ! make -C src
 then
-	if ! dpkg -s realpath 2>/dev/null | grep Status | grep -q installed
-	then
-		echo "Installing package: realpath"
-		sudo apt-get install -y --no-install-recommends realpath
-	fi
+	echo "Building pikrellcam failed."
+	exit 1
 fi
 
+# =============== the patched bcm2835-codec module ===============
+#
+# DKMS rebuilds it for every new kernel, so it needs the headers of the kernel
+# flavour (linux-headers-rpi-v6 on a Pi Zero / 1, -v7, -v7l, -v8, -2712 ...),
+# which apt then keeps up to date with the kernel.
+if [ "$CODEC_MODULE" == "yes" ]
+then
+	KREL=`uname -r`
+	FLAVOUR=${KREL##*+rpt-}
+	echo "Installing the patched bcm2835-codec module (kernel $KREL)..."
+	sudo apt-get install -y --no-install-recommends dkms v4l-utils linux-headers-$FLAVOUR
+	sudo apt-get install -y --no-install-recommends linux-headers-$KREL 2>/dev/null
+	if [ ! -d /lib/modules/$KREL/build ]
+	then
+		echo "No kernel headers for the running kernel $KREL (a newer kernel was"
+		echo "installed?): reboot and run this script again for the module."
+	else
+		# nothing may hold the encoder while the module is swapped
+		sudo systemctl stop pikrellcam.service 2>/dev/null
+		pkill -x pikrellcam && sleep 3
+	fi
+	if [ -d /lib/modules/$KREL/build ] && ! sudo kernel/install.sh
+	then
+		echo "The bcm2835-codec module was not installed: motion detection is off."
+	fi
+fi
 
 if [ ! -h /usr/local/bin/pikrellcam ]
 then
@@ -220,34 +244,40 @@ then
 fi
 
 
-# =============== pikrellcam autostart to rc.local  ===============
+# =============== pikrellcam autostart: systemd service ===============
 #
-#CMD="su $USER -c '(sleep 5; \/home\/pi\/pikrellcam\/pikrellcam)  \&'"
-CMD="su $USER -c '(sleep 5; $PWD/pikrellcam) \&'"
+# Older installs started pikrellcam from /etc/rc.local: that line goes.
+if [ -f /etc/rc.local ] && grep -q pikrellcam /etc/rc.local
+then
+	echo "Removing the pikrellcam line from /etc/rc.local (now pikrellcam.service)."
+	sudo sed -i "/pikrellcam/d" /etc/rc.local
+fi
 
+SERVICE=/etc/systemd/system/pikrellcam.service
 if [ "$AUTOSTART" == "yes" ]
 then
-    if ! fgrep -q "$CMD" /etc/rc.local
-    then
-		if grep -q pikrellcam /etc/rc.local
-		then
-			sudo sed -i "/pikrellcam/d" /etc/rc.local
-		fi
-		echo "Adding a pikrellcam autostart command to /etc/rc.local:"
-        sudo sed -i "s|^exit.*|$CMD\n&|" /etc/rc.local
-		if ! [ -x /etc/rc.local ]
-		then
-			echo "Added execute permission to /etc/rc.local"
-			sudo chmod a+x /etc/rc.local
-		fi
-		grep pikrellcam /etc/rc.local
-    fi
-else
-	if grep -q pikrellcam /etc/rc.local
-	then
-		echo "Removing pikrellcam autostart line from /etc/rc.local."
-		sudo sed -i "/pikrellcam/d" /etc/rc.local
-	fi
+	echo "Installing $SERVICE (pikrellcam started at boot)"
+	printf "[Unit]
+Description=PiKrellCam
+After=network-online.target
+
+[Service]
+User=$USER
+ExecStartPre=/bin/sleep 5
+ExecStart=$PWD/pikrellcam
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
+" | sudo tee $SERVICE > /dev/null
+	sudo systemctl daemon-reload
+	sudo systemctl enable pikrellcam.service
+elif [ -f $SERVICE ]
+then
+	echo "Removing $SERVICE"
+	sudo systemctl disable pikrellcam.service
+	sudo rm -f $SERVICE
+	sudo systemctl daemon-reload
 fi
 
 
@@ -260,7 +290,7 @@ then
 	cp etc/pikrellcam.sudoers /tmp/pikrellcam.sudoers.tmp
 	sed -i "s|pikrellcam|$CMD|" /tmp/pikrellcam.sudoers.tmp
 	sed -i "s/USER/$USER/" /tmp/pikrellcam.sudoers.tmp
-	sudo chown root.root /tmp/pikrellcam.sudoers.tmp
+	sudo chown root:root /tmp/pikrellcam.sudoers.tmp
 	sudo chmod 440 /tmp/pikrellcam.sudoers.tmp
 	sudo mv /tmp/pikrellcam.sudoers.tmp /etc/sudoers.d/pikrellcam
 #	sudo cat /etc/sudoers.d/pikrellcam
@@ -283,7 +313,18 @@ fi
 if [ "$PASSWORD" != "" ]
 then
 	htpasswd -bc $HTPASSWD $USER $PASSWORD
-	sudo chown $USER.www-data $HTPASSWD
+fi
+# nginx (www-data) reads the password file, PHP reads and writes
+# config-user.php: with a restored or copied www/ they may have lost that.
+if [ -f $HTPASSWD ]
+then
+	sudo chown $USER:www-data $HTPASSWD
+	sudo chmod 640 $HTPASSWD
+fi
+if [ -f www/config-user.php ]
+then
+	sudo chown $USER:www-data www/config-user.php
+	sudo chmod 664 www/config-user.php
 fi
 
 
@@ -298,12 +339,7 @@ then
 	sudo sed -i  '/access_log/c\	access_log off;' /etc/nginx/nginx.conf
 fi
 
-if ((DEB_VERSION < JESSIE))
-then
-	NGINX_SITE=etc/nginx-wheezy-site-default
-else
-	NGINX_SITE=etc/nginx-jessie-site-default
-fi
+NGINX_SITE=etc/nginx-jessie-site-default
 
 echo "Installing /etc/nginx/sites-available/pikrellcam"
 echo "    nginx web server port: $PORT"
@@ -313,13 +349,10 @@ sudo sed -i "s|PIKRELLCAM_WWW|$PWD/www|; \
 			s/PORT/$PORT/" \
 			/etc/nginx/sites-available/pikrellcam
 
-if ((DEB_VERSION >= BUSTER))
-then
-	sudo sed -i "s/php5/php\/php7.3/" /etc/nginx/sites-available/pikrellcam
-elif ((DEB_VERSION >= STRETCH))
-then
-	sudo sed -i "s/php5/php\/php7.0/" /etc/nginx/sites-available/pikrellcam
-fi
+# The socket of the distribution's PHP (php-fpm depends on php8.4-fpm on trixie)
+PHP_FPM=`dpkg-query -W -f='${Depends}' php-fpm 2>/dev/null | grep -o 'php[0-9.]*-fpm' | head -1`
+PHP_FPM=${PHP_FPM:-php8.4-fpm}
+sudo sed -i "s|/var/run/php5-fpm.sock|/run/php/$PHP_FPM.sock|" /etc/nginx/sites-available/pikrellcam
 
 NGINX_SITE=/etc/nginx/sites-available/pikrellcam
 
@@ -361,7 +394,7 @@ then
 	rm -f $fifo
 	mkfifo $fifo
 fi
-sudo chown $USER.www-data $fifo
+sudo chown $USER:www-data $fifo
 sudo chmod 664 $fifo
 
 
