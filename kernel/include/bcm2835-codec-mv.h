@@ -1,6 +1,6 @@
 /*
  * bcm2835-codec-mv.h - user space side of the inline motion vector control of
- * the patched bcm2835-codec driver (../0001-bcm2835-codec-h264-inline-motion-vectors.patch).
+ * the patched bcm2835-codec driver (../0002-bcm2835-codec-h264-inline-motion-vectors.patch).
  *
  * The H.264 encoder (/dev/video11, V4L2 M2M, multi-planar API) gets one more
  * control. When it is on, every encoded frame but a key frame gives one more

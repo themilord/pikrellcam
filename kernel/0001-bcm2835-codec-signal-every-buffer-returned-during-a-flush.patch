@@ -1,0 +1,140 @@
+PR https://github.com/raspberrypi/linux/pull/7713 (open, 2026-11-30), unchanged;
+paths relative to kernel/vendor (patch -p0). Drop this file when it is merged
+into the Raspberry Pi kernel and kernel/vendor is updated.
+
+From a8f2f90aeacffb7ab5ae3f50df3cb4933e381235 Mon Sep 17 00:00:00 2001
+From: Rabii Rahmouni <rahmounirabii.me@gmail.com>
+Date: Fri, 23 Oct 2026 23:14:07 +0100
+Subject: [PATCH] staging: vc04_services: bcm2835-codec: Signal every buffer
+ returned during a flush
+
+buffers_with_vpu is decremented in buffer_work_cb() before the buffer
+callback runs. With the port disabled, ip_buffer_cb() and op_buffer_cb()
+only signalled frame_cmplt if the counter was still non-zero, so the
+callback of the last returned buffer never signalled. When
+bcm2835_codec_flush_buffers() saw one buffer still with the VPU, it then
+slept the whole COMPLETE_TIMEOUT (2 s) under dev_mutex and logged
+"Timeout waiting for buffers to be returned - 0 outstanding", stalling
+QBUF/DQBUF of every other decoder instance meanwhile (a video playing
+in another instance freezes for ~2 s).
+
+With several buffers outstanding, the same condition made the single
+wait in bcm2835_codec_flush_buffers() return on the first returned
+buffer rather than the last. For a decoder, stopping the CAPTURE queue
+while the input port is still enabled then re-enables the output port,
+and op_buffer_cb() resubmits the empty buffers the VPU returns after
+that with vchiq_mmal_submit_buffer() instead of handing them back to
+videobuf2. Eliran Sapir reported this on a Pi Zero W running two
+concurrent H.264 decodes: videobuf2 warns that stop_streaming leaves
+buffers in active state, followed by faults in buffer_work_cb and a
+hung board.
+
+Signal frame_cmplt for every buffer returned while the port is disabled,
+including the EOS and error paths that are also counted in
+buffers_with_vpu, and make the flush wait loop while buffers remain with
+the VPU, each wait still bounded by COMPLETE_TIMEOUT. The flush now
+returns once no buffer is left with the VPU, or after a COMPLETE_TIMEOUT
+expires with one still outstanding.
+
+Link: https://github.com/raspberrypi/linux/issues/7712
+Link: https://github.com/raspberrypi/linux/pull/7713#issuecomment-6429551509
+Signed-off-by: Rabii Rahmouni <rahmounirabii.me@gmail.com>
+---
+ .../bcm2835-codec/bcm2835-v4l2-codec.c        | 35 ++++++++++++++++---
+ 1 file changed, 30 insertions(+), 5 deletions(-)
+
+diff --git bcm2835-codec/bcm2835-v4l2-codec.c bcm2835-codec/bcm2835-v4l2-codec.c
+index 903cb88d810c47..4e18f9a08c355c 100644
+--- bcm2835-codec/bcm2835-v4l2-codec.c
++++ bcm2835-codec/bcm2835-v4l2-codec.c
+@@ -978,6 +978,9 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: eos buffer returned.\n",
+ 			 __func__);
+ 		ctx->q_data[V4L2_M2M_SRC].eos_buffer_in_use = false;
++		/* Counted in buffers_with_vpu too: signal it during a flush. */
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 
+@@ -987,6 +990,8 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 			/* there was a buffer with the error so return it */
+ 			vb2_buffer_done(&buf->m2m.vb.vb2_buf,
+ 					VB2_BUF_STATE_ERROR);
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 	if (mmal_buf->cmd) {
+@@ -1008,7 +1013,14 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d input buffers\n",
+ 		 __func__, ctx->num_ip_buffers);
+ 
+-	if (!port->enabled && atomic_read(&port->buffers_with_vpu))
++	/*
++	 * buffers_with_vpu has already been decremented for this buffer
++	 * (buffer_work_cb), so signal every buffer returned while the port is
++	 * disabled: conditioning on the counter lost the LAST one, and the flush
++	 * then slept COMPLETE_TIMEOUT under dev_mutex, stalling every other
++	 * decoder instance.
++	 */
++	if (!port->enabled)
+ 		complete(&ctx->frame_cmplt);
+ }
+ 
+@@ -1182,6 +1194,8 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 			/* there was a buffer with the error so return it */
+ 			vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_ERROR);
+ 		}
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 
+@@ -1211,8 +1225,7 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 		if (!(mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_EOS)) {
+ 			if (!port->enabled) {
+ 				vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_QUEUED);
+-				if (atomic_read(&port->buffers_with_vpu))
+-					complete(&ctx->frame_cmplt);
++				complete(&ctx->frame_cmplt);
+ 			} else {
+ 				vchiq_mmal_submit_buffer(ctx->dev->instance,
+ 							 &ctx->component->output[0],
+@@ -1259,7 +1272,14 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d output buffers\n",
+ 		 __func__, ctx->num_op_buffers);
+ 
+-	if (!port->enabled && atomic_read(&port->buffers_with_vpu))
++	/*
++	 * buffers_with_vpu has already been decremented for this buffer
++	 * (buffer_work_cb), so signal every buffer returned while the port is
++	 * disabled: conditioning on the counter lost the LAST one, and the flush
++	 * then slept COMPLETE_TIMEOUT under dev_mutex, stalling every other
++	 * decoder instance.
++	 */
++	if (!port->enabled)
+ 		complete(&ctx->frame_cmplt);
+ }
+ 
+@@ -3028,7 +3048,11 @@ static void bcm2835_codec_flush_buffers(struct bcm2835_codec_ctx *ctx,
+ {
+ 	int ret;
+ 
+-	if (atomic_read(&port->buffers_with_vpu)) {
++	/*
++	 * Each buffer returned while the port is disabled signals frame_cmplt
++	 * once; wait until none is left with the VPU, each wait bounded.
++	 */
++	while (atomic_read(&port->buffers_with_vpu)) {
+ 		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: Waiting for buffers to be returned - %d outstanding\n",
+ 			 __func__, atomic_read(&port->buffers_with_vpu));
+ 		ret = wait_for_completion_timeout(&ctx->frame_cmplt,
+@@ -3037,6 +3061,7 @@ static void bcm2835_codec_flush_buffers(struct bcm2835_codec_ctx *ctx,
+ 			v4l2_err(&ctx->dev->v4l2_dev, "%s: Timeout waiting for buffers to be returned - %d outstanding\n",
+ 				 __func__,
+ 				 atomic_read(&port->buffers_with_vpu));
++			break;
+ 		}
+ 	}
+ }

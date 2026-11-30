@@ -22,7 +22,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp -r "$HERE/vendor/." "$OUT/"
 rm -f "$OUT/UPSTREAM"
-(cd "$OUT" && patch -p0 --quiet < "$HERE/0001-bcm2835-codec-h264-inline-motion-vectors.patch")
+(cd "$OUT" && for p in "$HERE"/0*.patch; do patch -p0 --quiet < "$p" || exit 1; done)
 cp "$HERE/Kbuild.codec" "$OUT/bcm2835-codec/Kbuild"
 
 make -C "$KDIR" M="$OUT/bcm2835-codec" modules

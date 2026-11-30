@@ -53,7 +53,7 @@ rm -rf "$SRC"
 mkdir -p "$SRC"
 cp -r "$HERE/vendor/." "$SRC/"
 rm -f "$SRC/UPSTREAM"
-(cd "$SRC" && patch -p0 --quiet < "$HERE/0001-bcm2835-codec-h264-inline-motion-vectors.patch")
+(cd "$SRC" && for p in "$HERE"/0*.patch; do patch -p0 --quiet < "$p" || exit 1; done)
 cp "$HERE/Kbuild.codec" "$SRC/bcm2835-codec/Kbuild"
 cp "$HERE/dkms.conf" "$SRC/"
 

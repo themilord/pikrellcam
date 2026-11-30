@@ -1,6 +1,6 @@
 /*
  * mvtest - checks the H.264 inline motion vectors of the patched bcm2835-codec
- * driver on a Pi (kernel/0001-bcm2835-codec-h264-inline-motion-vectors.patch).
+ * driver on a Pi (kernel/0002-bcm2835-codec-h264-inline-motion-vectors.patch).
  *
  * No camera is needed: the frames are made here. A fixed noise texture is the
  * background; a 64 x 64 square with another texture moves over it by a known
