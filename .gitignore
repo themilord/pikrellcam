@@ -16,3 +16,4 @@ pikrellcam
 kernel/bld-*
 tools/mvtest/mvtest
 tools/mvtest/jpegtest
+__pycache__/
