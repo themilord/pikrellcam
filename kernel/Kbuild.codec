@@ -1,0 +1,8 @@
+# Kbuild of the out-of-tree bcm2835-codec module (copied to bcm2835-codec/Kbuild
+# of the build tree by build.sh). Same as the in-tree
+# drivers/staging/vc04_services/bcm2835-codec/Makefile; the "../vchiq-mmal/..."
+# includes of the driver find the vendored headers next to it.
+obj-m += bcm2835-codec.o
+bcm2835-codec-objs := bcm2835-v4l2-codec.o
+
+ccflags-y += -D__VCCOREVER__=0x04000000

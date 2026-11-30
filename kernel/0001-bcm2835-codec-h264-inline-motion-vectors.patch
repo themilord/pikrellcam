@@ -1,0 +1,207 @@
+diff --git bcm2835-codec/bcm2835-v4l2-codec.c bcm2835-codec/bcm2835-v4l2-codec.c
+index 903cb88d810c..ca81bebfde22 100644
+--- bcm2835-codec/bcm2835-v4l2-codec.c
++++ bcm2835-codec/bcm2835-v4l2-codec.c
+@@ -44,6 +44,27 @@
+ 
+ MODULE_IMPORT_NS("DMA_BUF");
+ 
++/*
++ * H.264 inline motion vectors (encoder only).
++ *
++ * The VideoCore H.264 encoder can deliver the motion vectors of every frame it
++ * encodes (MMAL_PARAMETER_VIDEO_ENCODE_INLINE_VECTORS), as raspivid and the
++ * original picamera offered with the firmware camera stack. With the control
++ * on, each frame but a key frame gives one more CAPTURE buffer right after its
++ * H.264 data: an array of ((width + 15) / 16 + 1) * ((height + 15) / 16)
++ * entries { s8 x; s8 y; u16 sad; }, one per 16x16 macroblock plus one extra
++ * column; x / y in pixels, pointing to where the block was in the frame
++ * before. It carries the frame's timestamp and V4L2_BUF_FLAG_TIMECODE with
++ * "MVEC" in timecode.userbits; H.264 buffers never have
++ * V4L2_BUF_FLAG_TIMECODE set.
++ * The control is off by default, so the CAPTURE stream is unchanged for
++ * applications that do not know it. Queue enough CAPTURE buffers: each frame
++ * needs two.
++ */
++#define V4L2_CID_CODEC_BCM2835_BASE		(V4L2_CTRL_CLASS_CODEC | 0x1300)
++#define V4L2_CID_CODEC_BCM2835_H264_INLINE_VECTORS \
++						(V4L2_CID_CODEC_BCM2835_BASE + 0)
++
+ /*
+  * Default /dev/videoN node numbers for decode and encode.
+  * Deliberately avoid the very low numbers as these are often taken by webcams
+@@ -728,6 +749,7 @@ struct bcm2835_codec_ctx {
+ 	bool aborting;
+ 	int num_ip_buffers;
+ 	int num_op_buffers;
++	u64 last_op_timestamp;	/* of the last H.264 buffer: its vectors follow */
+ 	struct completion frame_cmplt;
+ };
+ 
+@@ -978,6 +1000,8 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: eos buffer returned.\n",
+ 			 __func__);
+ 		ctx->q_data[V4L2_M2M_SRC].eos_buffer_in_use = false;
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 
+@@ -987,6 +1011,8 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 			/* there was a buffer with the error so return it */
+ 			vb2_buffer_done(&buf->m2m.vb.vb2_buf,
+ 					VB2_BUF_STATE_ERROR);
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 	if (mmal_buf->cmd) {
+@@ -1008,7 +1034,7 @@ static void ip_buffer_cb(struct vchiq_mmal_instance *instance,
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d input buffers\n",
+ 		 __func__, ctx->num_ip_buffers);
+ 
+-	if (!port->enabled && atomic_read(&port->buffers_with_vpu))
++	if (!port->enabled)
+ 		complete(&ctx->frame_cmplt);
+ }
+ 
+@@ -1182,6 +1208,8 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 			/* there was a buffer with the error so return it */
+ 			vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_ERROR);
+ 		}
++		if (!port->enabled)
++			complete(&ctx->frame_cmplt);
+ 		return;
+ 	}
+ 
+@@ -1211,8 +1239,7 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 		if (!(mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_EOS)) {
+ 			if (!port->enabled) {
+ 				vb2_buffer_done(&vb2->vb2_buf, VB2_BUF_STATE_QUEUED);
+-				if (atomic_read(&port->buffers_with_vpu))
+-					complete(&ctx->frame_cmplt);
++				complete(&ctx->frame_cmplt);
+ 			} else {
+ 				vchiq_mmal_submit_buffer(ctx->dev->instance,
+ 							 &ctx->component->output[0],
+@@ -1250,16 +1277,31 @@ static void op_buffer_cb(struct vchiq_mmal_instance *instance,
+ 		break;
+ 	}
+ 
+-	if (mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_KEYFRAME)
+-		vb2->flags |= V4L2_BUF_FLAG_KEYFRAME;
++	if (mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_CODECSIDEINFO) {
++		/*
++		 * Inline motion vectors, not H.264 data: mark them
++		 * (V4L2_CID_CODEC_BCM2835_H264_INLINE_VECTORS). vb2 clears
++		 * V4L2_BUF_FLAG_TIMECODE when a CAPTURE buffer is queued.
++		 */
++		vb2->flags |= V4L2_BUF_FLAG_TIMECODE;
++		memset(&vb2->timecode, 0, sizeof(vb2->timecode));
++		memcpy(vb2->timecode.userbits, "MVEC", 4);
++		/* The VPU sends them right after their frame, with pts 0 */
++		vb2->vb2_buf.timestamp = ctx->last_op_timestamp;
++	} else {
++		if (mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_KEYFRAME)
++			vb2->flags |= V4L2_BUF_FLAG_KEYFRAME;
++		ctx->last_op_timestamp = vb2->vb2_buf.timestamp;
++	}
+ 
+ 	vb2_buffer_done(&vb2->vb2_buf, buf_state);
+-	ctx->num_op_buffers++;
++	if (!(mmal_buf->mmal_flags & MMAL_BUFFER_HEADER_FLAG_CODECSIDEINFO))
++		ctx->num_op_buffers++;
+ 
+ 	v4l2_dbg(2, debug, &ctx->dev->v4l2_dev, "%s: done %d output buffers\n",
+ 		 __func__, ctx->num_op_buffers);
+ 
+-	if (!port->enabled && atomic_read(&port->buffers_with_vpu))
++	if (!port->enabled)
+ 		complete(&ctx->frame_cmplt);
+ }
+ 
+@@ -2424,6 +2466,17 @@ static int bcm2835_codec_s_ctrl(struct v4l2_ctrl *ctrl)
+ 		ret = 0;
+ 		break;
+ 
++	case V4L2_CID_CODEC_BCM2835_H264_INLINE_VECTORS:
++		if (!ctx->component)
++			break;
++
++		ret = vchiq_mmal_port_parameter_set(ctx->dev->instance,
++						    &ctx->component->output[0],
++						    MMAL_PARAMETER_VIDEO_ENCODE_INLINE_VECTORS,
++						    &ctrl->val,
++						    sizeof(ctrl->val));
++		break;
++
+ 	case V4L2_CID_JPEG_COMPRESSION_QUALITY:
+ 		if (!ctx->component)
+ 			break;
+@@ -2450,6 +2503,17 @@ static const struct v4l2_ctrl_ops bcm2835_codec_ctrl_ops = {
+ 	.s_ctrl = bcm2835_codec_s_ctrl,
+ };
+ 
++static const struct v4l2_ctrl_config bcm2835_codec_inline_vectors_ctrl = {
++	.ops = &bcm2835_codec_ctrl_ops,
++	.id = V4L2_CID_CODEC_BCM2835_H264_INLINE_VECTORS,
++	.name = "H264 Inline Motion Vectors",
++	.type = V4L2_CTRL_TYPE_BOOLEAN,
++	.min = 0,
++	.max = 1,
++	.step = 1,
++	.def = 0,
++};
++
+ static int vidioc_try_decoder_cmd(struct file *file, void *priv,
+ 				  struct v4l2_decoder_cmd *cmd)
+ {
+@@ -3028,15 +3092,27 @@ static void bcm2835_codec_flush_buffers(struct bcm2835_codec_ctx *ctx,
+ {
+ 	int ret;
+ 
+-	if (atomic_read(&port->buffers_with_vpu)) {
++	unsigned long end = jiffies + COMPLETE_TIMEOUT;
++
++	/*
++	 * Wait until the VPU has returned every buffer: each return wakes us
++	 * while the port is disabled (the buffers_with_vpu count drops before
++	 * the callback). Waiting for one return only let stop_streaming go on
++	 * with buffers still at the VPU; vb2 cancelled them, their late returns
++	 * hit freed buffers and the kernel oopsed when pikrellcam exited while
++	 * encoding with motion vectors on a Pi Zero W.
++	 */
++	while (atomic_read(&port->buffers_with_vpu)) {
++		long left = (long)(end - jiffies);
++
+ 		v4l2_dbg(1, debug, &ctx->dev->v4l2_dev, "%s: Waiting for buffers to be returned - %d outstanding\n",
+ 			 __func__, atomic_read(&port->buffers_with_vpu));
+-		ret = wait_for_completion_timeout(&ctx->frame_cmplt,
+-						  COMPLETE_TIMEOUT);
++		ret = left > 0 ? wait_for_completion_timeout(&ctx->frame_cmplt, left) : 0;
+ 		if (ret <= 0) {
+ 			v4l2_err(&ctx->dev->v4l2_dev, "%s: Timeout waiting for buffers to be returned - %d outstanding\n",
+ 				 __func__,
+ 				 atomic_read(&port->buffers_with_vpu));
++			break;
+ 		}
+ 	}
+ }
+@@ -3427,7 +3503,7 @@ static int bcm2835_codec_open(struct file *file)
+ 	case ENCODE:
+ 	{
+ 		/* Encode controls */
+-		v4l2_ctrl_handler_init(hdl, 13);
++		v4l2_ctrl_handler_init(hdl, 14);
+ 
+ 		v4l2_ctrl_new_std_menu(hdl, &bcm2835_codec_ctrl_ops,
+ 				       V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+@@ -3495,6 +3571,8 @@ static int bcm2835_codec_open(struct file *file)
+ 		ctx->gop_size = v4l2_ctrl_new_std(hdl, &bcm2835_codec_ctrl_ops,
+ 						  V4L2_CID_MPEG_VIDEO_GOP_SIZE,
+ 						  0, 0x7FFFFFFF, 1, 60);
++		v4l2_ctrl_new_custom(hdl, &bcm2835_codec_inline_vectors_ctrl,
++				     NULL);
+ 		if (hdl->error) {
+ 			rc = hdl->error;
+ 			goto free_ctrl_handler;

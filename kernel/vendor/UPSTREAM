@@ -1,0 +1,15 @@
+Unchanged files from https://github.com/raspberrypi/linux, branch rpi-6.18.y,
+commit 16ae2649dcfadf9d81445b1177a3191efa3cb82e (Linux 6.18.65), directory
+drivers/staging/vc04_services/. They are the same at the merge of Linux 6.18.60
+(0b41724521c9), the kernel of Raspberry Pi OS trixie's linux-image-rpi-v6
+1:6.18.60-1+rpt1 (2026-11).
+
+  bcm2835-codec/bcm2835-v4l2-codec.c   the driver (patched at build time)
+  vchiq-mmal/*.h                       MMAL message and parameter definitions
+  interface/vchiq_arm/vchiq_bus.h      VCHIQ bus driver registration
+
+The module links against the running kernel's bcm2835-mmal-vchiq and vchiq
+modules (vchiq_mmal_*, vchiq_driver_register), so these headers must describe
+the same structures as that kernel. After a kernel series change (e.g. 6.18 to
+a newer branch), copy the files again from that branch and check that the
+patch still applies (build.sh).
