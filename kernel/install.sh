@@ -75,7 +75,10 @@ modinfo -n bcm2835-codec
 if command -v v4l2-ctl >/dev/null; then
 	# the reloaded module registers its devices a moment later
 	t=0
-	until v4l2-ctl -d /dev/video11 -l 2>/dev/null | grep -i 'inline motion vectors'; do
+	# v4l2-ctl -l prints the name as h264_inline_motion_vectors; the check
+	# for "inline motion vectors" never matched and said "control not found"
+	# after every successful install (Pi Zero W, 2026-11-30)
+	until v4l2-ctl -d /dev/video11 -l 2>/dev/null | grep -i -E 'inline.motion.vectors'; do
 		t=$((t + 1))
 		[ $t -le 10 ] || { echo "control not found on /dev/video11" >&2; exit 1; }
 		sleep 1
