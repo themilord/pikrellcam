@@ -50,7 +50,7 @@
 
 #include "utils.h"
 
-#define	PIKRELLCAM_VERSION	"4.3.2"
+#define	PIKRELLCAM_VERSION	"5.0.0"
 
 
 //TCP Stream Server

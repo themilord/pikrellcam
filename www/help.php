@@ -70,6 +70,18 @@ And there is a Raspberry Pi
 <span style='font-size: 1.5em; font-weight: 650;'>Recent Release Notes</span><hr>
 <div class='indent0'>
 
+Version 5.0.0
+<div class='indent1'>
+Port to Raspberry Pi OS trixie: libcamera instead of the legacy MMAL camera stack,
+the V4L2 H.264 and JPEG encoders of the GPU, and a patched bcm2835-codec kernel
+module (kernel/, DKMS) that gives the motion vectors the motion detection needs.
+Usage and settings are as before; see README.md for what changed (mp4 files by
+ffmpeg, autostart by pikrellcam.service, stills at the video size, Python 3
+scripts). The MMAL version for Buster and older stays at
+<a href="https://github.com/billw2/pikrellcam">billw2/pikrellcam</a>.
+</div>
+<br>
+
 Version 4.3.2
 <div class='indent1'>
 Detect camera to determine resolution options shown in GUI and added
@@ -153,17 +165,20 @@ Stills have a thumbs view.
 <div class='indent0'>
 PiKrellCam is installed from a github git repository using the command line. The install
 is cloning the repository in the /home/pi directory and running the install script.
+This version needs Raspberry Pi OS trixie (Debian 13) and a Pi 0 to 4 (the Pi 5 has no
+H.264 encoder); the camera is found by libcamera
+(<span style='font-weight:700'>camera_auto_detect=1</span>, the default).
 An install for a user other than pi should be possible.  The user needs sudo permission at
 least for commands chown, chmod, mkdir and should be in groups audio and video
 (and gpio if using servos).
 <pre>
 cd /home/pi
-git clone https://github.com/billw2/pikrellcam.git
+git clone https://github.com/themilord/pikrellcam.git
 cd pikrellcam
 ./install-pikrellcam.sh
 </pre>
-The install-pikrellcam.sh script installs needed packages and prompts for
-three things to configure:
+The install-pikrellcam.sh script installs needed packages, builds pikrellcam
+(some minutes on a Pi Zero) and prompts for four things to configure:
 	<ul>
 	<li>Port number for the nginx web server
 	to listen on.  The default is 80, but an alternate non standard port number can
@@ -171,8 +186,14 @@ three things to configure:
 	&nbsp; &nbsp; &nbsp;<span style='font-weight:700'>http://your_pi:port_number</span>
 	</li>
 	<p>
-	<li>Auto start: if enabled a line will be added to
-	<span style='font-weight:700'>/etc/rc.local</span> so that pikrellcam will be
+	<li>The motion vector kernel module: motion detection needs the motion vectors of
+	the GPU's H.264 encoder, which only the patched bcm2835-codec module gives
+	(built with DKMS, so kernel updates rebuild it). Without it PiKrellCam records and
+	streams, but does not detect motion.
+	</li>
+	<p>
+	<li>Auto start: if enabled the systemd service
+	<span style='font-weight:700'>pikrellcam.service</span> is installed so that pikrellcam will be
 	auto started at boot.  If this is not enabled, pikrellcam will need to be started from
 	the web page or from a terminal after each boot.
 	</li>
@@ -181,7 +202,7 @@ three things to configure:
 	PiKrellCam web pages.
 	</li>
 	</ul>
-Any time you want to change how you configured these three configurations,
+Any time you want to change how you configured these configurations,
 just rerun the install script.
 <p>
 <span style='font-size: 1.2em; font-weight: 680;'>First Usage</span>
@@ -262,6 +283,9 @@ Go to the PiKrellCam web page in your browser (omit the port number if it was le
 	Expand the front page
 	<span style='font-weight:700'>System</span> panel and click the
 	<span <span class='btn-control'>Upgrade</span> button.<br>
+	The upgrade rebuilds pikrellcam on the Pi (some minutes on a Pi Zero). If the kernel
+	module in kernel/ changed, it says so: then run
+	<span style='font-weight:700'>sudo kernel/install.sh</span> in the install directory.<br>
 	After an upgrade to a new version PiKrellCam should be stopped
 	and restarted from the
 	<span style='font-weight:700'>System</span> panel and the web pages
@@ -282,7 +306,11 @@ Go to the PiKrellCam web page in your browser (omit the port number if it was le
 	<span style='font-weight:700'>Pi GPU</span> is the Pi video processor and its
 	components (encoders and resizer) run as threads separate from the
 	<span style='font-weight:700'>PiKrellCam</span> program which runs on the Pi Arm
-	microprocessor.<br>
+	microprocessor.
+	Since version 5 the camera and the resizer are reached through libcamera (the ISP
+	makes the video and the preview stream) and the encoders through V4L2
+	(/dev/video11 H.264 with the motion vectors, /dev/video31 JPEG); the annotate text is
+	drawn by PiKrellCam.<br>
 	</li>
 	<p>
 	<li>PiKrellCam runs as user pi for simplified install and other benefits
@@ -290,8 +318,9 @@ Go to the PiKrellCam web page in your browser (omit the port number if it was le
 	PHP files are run via the web server nginx and so run as the user www-data.
 	The install script created a <nobr><span style='font-weight:700'>/etc/sudoers.d/pikrellcam</span></nobr>
 	file to give the user www-data permission to start pikrellcam as user pi from the web page.
-	If the option to run pikrellcam at boot was selected, a line to start pikrellcam as user pi
-	was added to <nobr><span style='font-weight:700'>/etc/rc.local</span></nobr>
+	If the option to run pikrellcam at boot was selected, the systemd service
+	<nobr><span style='font-weight:700'>/etc/systemd/system/pikrellcam.service</span></nobr>
+	starts pikrellcam as user pi.
 	</li>
 	<p>
 	<li>The install script creates
@@ -1052,7 +1081,8 @@ Preset group and there will be no Servo button in the Config group.
 			</li>
 			<p>
 			<li><span style='font-weight:700'>video_mp4box_fps</span> - when zero, the mp4
-			boxing fps will track video_fps which is normally what you want. Set this to
+			boxing fps (now done by ffmpeg, the name is from MP4Box) will track video_fps
+			which is normally what you want. Set this to
 			a non zero value different from video_fps for fast or slow motion videos.
 			Or set to fractional values slightly different from video_fps to tune possible
 			audio/video drift for longer videos.
