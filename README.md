@@ -58,7 +58,10 @@ script installs it.
   never ends up in the H.264 stream (`kernel/include/bcm2835-codec-mv.h`).
 - Closing the encoder while it encodes waits for every buffer at the VPU. The
   unpatched driver went on early, which gave kernel warnings and an oops in the
-  ISP driver when a program was killed while recording.
+  ISP driver when a program was killed while recording. This part is
+  `kernel/0001-...patch`, unchanged from the open pull request
+  [raspberrypi/linux#7713](https://github.com/raspberrypi/linux/pull/7713) by
+  Rabii Rahmouni; the motion vectors are `0002`, on top of it.
 
 Other programs using the encoder are not affected (the control is off for
 them). Without the module pikrellcam still runs, records and streams, with
@@ -70,9 +73,9 @@ sudo kernel/install.sh --remove  # back to the kernel's own module
 v4l2-ctl -d /dev/video11 -l | grep vectors   # the new control is there
 ```
 
-The patch is against raspberrypi/linux `rpi-6.18.y` (`kernel/vendor/UPSTREAM`).
+The patches are against raspberrypi/linux `rpi-6.18.y` (`kernel/vendor/UPSTREAM`).
 A new kernel series with changes in this driver needs the vendored files
-updated.
+updated; once #7713 is merged there, `0001` is dropped.
 
 ## What changed for the user
 
@@ -136,6 +139,9 @@ stopped):
 | `sudo tools/mvtest/jpegtest` | the JPEG encoder against libjpeg: sizes, error per plane, open / close |
 | `tools/mvtest/startstop.sh 10` | pikrellcam started and stopped, recording every other run; every recording must become an mp4 |
 | `tools/mvtest/killtest.sh` | pikrellcam killed while streaming, kernel log checked |
+
+All passed on the Zero W with the module from `0001` + `0002` (2026-11-30):
+`mvtest -c 20`, `jpegtest`, `killtest.sh` 3 times, `startstop.sh 6`.
 
 ## Not done / limits
 
