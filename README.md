@@ -77,6 +77,13 @@ The patches are against raspberrypi/linux `rpi-6.18.y` (`kernel/vendor/UPSTREAM`
 A new kernel series with changes in this driver needs the vendored files
 updated; once #7713 is merged there, `0001` is dropped.
 
+The motion vectors stay out of tree: Raspberry Pi declined them
+([raspberrypi/linux#7809](https://github.com/raspberrypi/linux/issues/7809)),
+as marked CAPTURE buffers and a driver control outside mainline do not fit
+the V4L2 stateful encoder API, and a separate metadata node does not fit
+the M2M framework. So `0002` will not reach the kernel packages; the DKMS
+module is the way to get them.
+
 ## What changed for the user
 
 | Before (MMAL) | Now |

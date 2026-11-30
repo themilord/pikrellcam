@@ -1,7 +1,8 @@
 bcm2835-codec: H.264 inline motion vectors for the encoder
 
 On top of 0001 (raspberrypi/linux PR 7713); paths relative to kernel/vendor
-(patch -p0).
+(patch -p0). Out of tree only: declined upstream in raspberrypi/linux#7809
+(the marked buffers and the private control break the V4L2 encoder API).
 
 - V4L2_CID_CODEC_BCM2835_H264_INLINE_VECTORS (V4L2_CTRL_CLASS_CODEC | 0x1300,
   boolean, off by default, encoder only) sets
