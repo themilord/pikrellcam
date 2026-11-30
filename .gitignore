@@ -11,3 +11,8 @@ www/custom*
 www/custom.php
 www/user.php
 media
+# built on the Pi
+pikrellcam
+kernel/bld-*
+tools/mvtest/mvtest
+tools/mvtest/jpegtest

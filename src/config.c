@@ -19,6 +19,8 @@
 */
 
 #include "pikrellcam.h"
+#include "camera.h"
+#include "camcontrols.h"
 
 boolean
 config_boolean_value(char *value)
@@ -46,334 +48,221 @@ find_param(char *name, ParameterTable *table, int table_size)
 	}
 
 
-ParameterTable	exposure_mode_table[] =
+/* ========================================== */
+/* Camera settings. With MMAL each was a firmware parameter; with libcamera
+|  camcontrols.c maps the value and camera_libcamera.cpp sets the control with
+|  the next frame request. The names and ranges in pikrellcam.conf and on the
+|  web page stay as they were. Each returns 0 when the setting is taken.
+|  hflip, vflip and rotation are part of the camera configuration: changing
+|  them restarts the camera.
+*/
+
+#define CAMERA_SET_OK		0
+#define CAMERA_SET_INVALID	(-1)
+
+static boolean	in_camera_restart;
+static int		started_hflip = -1,
+				started_vflip = -1;
+
+static void
+log_not_available(char *option, char *setting)
 	{
-	{ MMAL_PARAM_EXPOSUREMODE_OFF,          "off" },
-	{ MMAL_PARAM_EXPOSUREMODE_AUTO,         "auto" },
-	{ MMAL_PARAM_EXPOSUREMODE_NIGHT,        "night" },
-	{ MMAL_PARAM_EXPOSUREMODE_NIGHTPREVIEW, "nightpreview" },
-	{ MMAL_PARAM_EXPOSUREMODE_BACKLIGHT,    "backlight" },
-	{ MMAL_PARAM_EXPOSUREMODE_SPOTLIGHT,    "spotlight" },
-	{ MMAL_PARAM_EXPOSUREMODE_SPORTS,       "sports" },
-	{ MMAL_PARAM_EXPOSUREMODE_SNOW,         "snow" },
-	{ MMAL_PARAM_EXPOSUREMODE_BEACH,        "beach" },
-	{ MMAL_PARAM_EXPOSUREMODE_VERYLONG,     "verylong" },
-	{ MMAL_PARAM_EXPOSUREMODE_FIXEDFPS,     "fixedfps" },
-	{ MMAL_PARAM_EXPOSUREMODE_ANTISHAKE,    "antishake" },
-	{ MMAL_PARAM_EXPOSUREMODE_FIREWORKS,    "fireworks" }
-	};
+	log_printf("camera: %s %s is not available with libcamera\n", option, setting);
+	}
 
-#define	EXPOSURE_MODE_TABLE_SIZE	\
-			(sizeof(exposure_mode_table) / sizeof(ParameterTable))
-
-MMAL_STATUS_T
+int
 exposure_mode_set(char *option, char *setting)
 	{
-	MMAL_PARAM_EXPOSUREMODE_T		value;
-	MMAL_PARAMETER_EXPOSUREMODE_T	exp_mode =
-										{ { MMAL_PARAMETER_EXPOSURE_MODE,
-										sizeof(exp_mode) }, 0};
-	MMAL_STATUS_T					status = MMAL_EINVAL;
+	CcExposure	e;
 
-	if ((value = find_param(setting,
-				exposure_mode_table, EXPOSURE_MODE_TABLE_SIZE)) >= 0)
-		{
-		exp_mode.value = value;
-		status = mmal_port_parameter_set(camera.control_port,
-										&exp_mode.hdr);
-		}
-	return status;
+	if (cc_exposure_mode(setting, &e) < 0)
+		return CAMERA_SET_INVALID;
+	cam_set_int(CAM_AE_ENABLE, e.auto_exposure);
+	if (e.auto_exposure)
+		cam_set_int(CAM_AE_EXPOSURE_MODE, e.exposure_mode);
+	return CAMERA_SET_OK;
 	}
 
-ParameterTable	metering_mode_table[] =
-	{
-	{ MMAL_PARAM_EXPOSUREMETERINGMODE_AVERAGE,	"average"},
-	{ MMAL_PARAM_EXPOSUREMETERINGMODE_SPOT,		"spot" },
-	{ MMAL_PARAM_EXPOSUREMETERINGMODE_BACKLIT,	"backlit" },
-	{ MMAL_PARAM_EXPOSUREMETERINGMODE_MATRIX,	"matrix" }
-	};
-
-#define	METERING_MODE_TABLE_SIZE	\
-			(sizeof(metering_mode_table) / sizeof(ParameterTable))
-
-MMAL_STATUS_T
+int
 metering_mode_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_EXPOSUREMETERINGMODE_T	meter_mode =
-			{{MMAL_PARAMETER_EXP_METERING_MODE,sizeof(meter_mode)}, 0};
-	int				value;
-	MMAL_STATUS_T	status = MMAL_EINVAL;
+	int	mode = cc_metering_mode(setting);
 
-	if ((value = find_param(setting, metering_mode_table,
-							METERING_MODE_TABLE_SIZE)) >= 0)
-		{
-		meter_mode.value = value;
-		status = mmal_port_parameter_set(camera.control_port,
-							&meter_mode.hdr);
-		}
-	return status;
+	if (mode < 0)
+		return CAMERA_SET_INVALID;
+	cam_set_int(CAM_AE_METERING_MODE, mode);
+	return CAMERA_SET_OK;
 	}
 
-ParameterTable awb_mode_table[] =
-	{
-	{ MMAL_PARAM_AWBMODE_OFF,           "off" },
-	{ MMAL_PARAM_AWBMODE_AUTO,          "auto" },
-	{ MMAL_PARAM_AWBMODE_SUNLIGHT,      "sunlight" },
-	{ MMAL_PARAM_AWBMODE_CLOUDY,        "cloudy" },
-	{ MMAL_PARAM_AWBMODE_SHADE,         "shade" },
-	{ MMAL_PARAM_AWBMODE_TUNGSTEN,      "tungsten" },
-	{ MMAL_PARAM_AWBMODE_FLUORESCENT,   "flourescent" },
-	{ MMAL_PARAM_AWBMODE_INCANDESCENT,  "incandescent" },
-	{ MMAL_PARAM_AWBMODE_FLASH,         "flash" },
-	{ MMAL_PARAM_AWBMODE_HORIZON,       "horizon" },
-	{ MMAL_PARAM_AWBMODE_GREYWORLD,       "greyworld" }
-	};
-
-#define	AWB_MODE_TABLE_SIZE	\
-			(sizeof(awb_mode_table) / sizeof(ParameterTable))
-
-MMAL_STATUS_T
+int
 awb_mode_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_AWBMODE_T	awb_mode =
-				{ { MMAL_PARAMETER_AWB_MODE, sizeof(awb_mode) }, 0 };
-	int				value;
-	MMAL_STATUS_T	status = MMAL_EINVAL;
+	CcAwb	a;
 
-	if ((value = find_param(setting, awb_mode_table,
-						AWB_MODE_TABLE_SIZE)) >= 0)
-		{
-		awb_mode.value = value;
-		status = mmal_port_parameter_set(camera.control_port,
-						&awb_mode.hdr);
-		}
-	return status;
+	if (cc_awb_mode(setting, &a) < 0)
+		return CAMERA_SET_INVALID;
+	cam_set_int(CAM_AWB_ENABLE, a.auto_awb);
+	if (a.auto_awb)
+		cam_set_int(CAM_AWB_MODE, a.awb_mode);
+	return CAMERA_SET_OK;
 	}
 
-
-ParameterTable image_fx_table[] =
-	{
-	{ MMAL_PARAM_IMAGEFX_NONE,          "none" },
-	{ MMAL_PARAM_IMAGEFX_NEGATIVE,      "negative" },
-	{ MMAL_PARAM_IMAGEFX_SOLARIZE,      "solarize" },
-//	{ MMAL_PARAM_IMAGEFX_POSTERIZE,     "posterize" },
-//	{ MMAL_PARAM_IMAGEFX_WHITEBOARD,    "whiteboard" },
-//	{ MMAL_PARAM_IMAGEFX_BLACKBOARD,    "blackboard" },
-	{ MMAL_PARAM_IMAGEFX_SKETCH,        "sketch" },
-	{ MMAL_PARAM_IMAGEFX_DENOISE,       "denoise" },
-	{ MMAL_PARAM_IMAGEFX_EMBOSS,        "emboss" },
-	{ MMAL_PARAM_IMAGEFX_OILPAINT,      "oilpaint" },
-	{ MMAL_PARAM_IMAGEFX_HATCH,         "hatch" },
-	{ MMAL_PARAM_IMAGEFX_GPEN,          "gpen" },
-	{ MMAL_PARAM_IMAGEFX_PASTEL,        "pastel" },
-	{ MMAL_PARAM_IMAGEFX_WATERCOLOUR,   "watercolor" },
-	{ MMAL_PARAM_IMAGEFX_FILM,          "film" },
-	{ MMAL_PARAM_IMAGEFX_BLUR,          "blur" },
-	{ MMAL_PARAM_IMAGEFX_SATURATION,    "saturation" },
-	{ MMAL_PARAM_IMAGEFX_COLOURSWAP,    "colorswap" },
-	{ MMAL_PARAM_IMAGEFX_WASHEDOUT,     "washedout" },
-	{ MMAL_PARAM_IMAGEFX_POSTERISE,     "posterise" },
-//	{ MMAL_PARAM_IMAGEFX_COLOURPOINT,   "colorpoint" },
-//	{ MMAL_PARAM_IMAGEFX_COLOURBALANCE, "colourbalance" },
-	{ MMAL_PARAM_IMAGEFX_CARTOON,       "cartoon" }
-	};
-
-#define	IMAGE_FX_TABLE_SIZE	\
-			(sizeof(image_fx_table) / sizeof(ParameterTable))
-
-MMAL_STATUS_T
+int
 image_effect_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_IMAGEFX_T	image_fx =
-				{ { MMAL_PARAMETER_IMAGE_EFFECT, sizeof(image_fx) }, 0 };
-	MMAL_PARAM_IMAGEFX_T		value;
-	MMAL_STATUS_T				status = MMAL_EINVAL;
-
-	if ((value = (MMAL_PARAM_IMAGEFX_T) find_param(setting, image_fx_table,
-							IMAGE_FX_TABLE_SIZE)) >= 0)
+	switch (cc_image_effect(setting))
 		{
-		image_fx.value = value;
-		status = mmal_port_parameter_set(camera.control_port,
-							&image_fx.hdr);
+		case 0:
+			return CAMERA_SET_OK;
+		case 1:
+			log_not_available(option, setting);	/* kept in the config */
+			return CAMERA_SET_OK;
+		default:
+			return CAMERA_SET_INVALID;
 		}
-	return status;
 	}
 
-ParameterTable parameter_table[] =
-	{
-	{ MMAL_PARAMETER_SHARPNESS,		"sharpness" },		/* -100 to 100 */
-	{ MMAL_PARAMETER_CONTRAST,		"contrast" },		/* -100 to 100 */
-	{ MMAL_PARAMETER_BRIGHTNESS,	"brightness" },		/*    0 to 100 */
-	{ MMAL_PARAMETER_SATURATION,	"saturation" },		/* -100 to 100 */
-
-	{ MMAL_PARAMETER_ISO, 			"iso" },					/* uint */
-	{ MMAL_PARAMETER_SHUTTER_SPEED,	"shutter_speed" },			/* uint */
-
-	{ MMAL_PARAMETER_EXPOSURE_COMP,
- 									"exposure_compensation" },	/* int -25 to 25 */
-	{ MMAL_PARAMETER_ROTATION,		"rotation" },				/* int */
-
-	{ MMAL_PARAMETER_VIDEO_STABILISATION,	"video_stabilisation" }, /* bool */
-	{ MMAL_PARAMETER_ENABLE_RAW_CAPTURE,	"raw_capture" },		/* bool */
-#if 0
-	{ MMAL_PARAMETER_DRAW_BOX_FACES_AND_FOCUS,	"draw_focus_box" },	/* bool */
-#endif
-	};
-
-
-#define	PARAMETER_TABLE_SIZE	\
-			(sizeof(parameter_table) / sizeof(ParameterTable))
-
-MMAL_STATUS_T
+int
 rational_control_set(char *option, char *setting)
 	{
-	MMAL_RATIONAL_T		rational;
-	int					param, value, min;
-	MMAL_STATUS_T		status = MMAL_EINVAL;
+	int		value = atoi(setting);
 
-	min = !strcmp(option, "brightness") ? 0 : -100;
-	value = atoi(setting);
-	if (value < min)
-		value = min;
-	if (value > 100)
-		value = 100;
-
-	param = find_param(option, parameter_table, PARAMETER_TABLE_SIZE);
-
-	if (param >= 0)
-		{
-		rational.num = value;
-		rational.den = 100;
-		status = mmal_port_parameter_set_rational(camera.control_port,
-								param, rational);
-		}
-	return status;
+	if (!strcmp(option, "brightness"))
+		cam_set_float(CAM_BRIGHTNESS, cc_brightness(value));
+	else if (!strcmp(option, "contrast"))
+		cam_set_float(CAM_CONTRAST, cc_contrast(value));
+	else if (!strcmp(option, "saturation"))
+		cam_set_float(CAM_SATURATION, cc_saturation(value));
+	else if (!strcmp(option, "sharpness"))
+		cam_set_float(CAM_SHARPNESS, cc_sharpness(value));
+	else
+		return CAMERA_SET_INVALID;
+	return CAMERA_SET_OK;
 	}
 
-MMAL_STATUS_T
+int
 boolean_control_set(char *option, char *setting)
 	{
-	int				value, param;
-	MMAL_STATUS_T	status = MMAL_EINVAL;
-
-	value = config_boolean_value(setting);
-	param = find_param(option, parameter_table, PARAMETER_TABLE_SIZE);
-	if (param >= 0)
-		{
-		status = mmal_port_parameter_set_boolean(camera.control_port,
-							param, value);
-		}
-	return status;
+	/* video_stabilisation, raw_capture: firmware features */
+	if (config_boolean_value(setting))
+		log_not_available(option, setting);
+	return CAMERA_SET_OK;
 	}
 
-MMAL_STATUS_T
+int
 int32_control_set(char *option, char *setting)
 	{
-	int				param, value;
-	MMAL_STATUS_T	status = MMAL_EINVAL;
-
-	value = atoi(setting);
-	param = find_param(option, parameter_table, PARAMETER_TABLE_SIZE);
-	if (param >= 0)
+	if (!strcmp(option, "exposure_compensation"))
 		{
-		status = mmal_port_parameter_set_int32(camera.control_port,
-							param, value);
+		cam_set_float(CAM_EXPOSURE_VALUE, cc_exposure_value(atoi(setting)));
+		return CAMERA_SET_OK;
 		}
-	return status;
+	return CAMERA_SET_INVALID;
 	}
 
-MMAL_STATUS_T
+int
 uint32_control_set(char *option, char *setting)
 	{
-	int				param;
-	uint32_t		value;
-	MMAL_STATUS_T	status = MMAL_EINVAL;
+	int	value = atoi(setting);
 
-	value = (uint32_t) atoi(setting);
-	param = find_param(option, parameter_table, PARAMETER_TABLE_SIZE);
-	if (param >= 0)
-		{
-		status = mmal_port_parameter_set_boolean(camera.control_port,
-							param, value);
-		}
-	return status;
+	if (!strcmp(option, "iso"))
+		cam_set_float(CAM_ANALOGUE_GAIN, cc_analogue_gain(value));
+	else if (!strcmp(option, "shutter_speed"))
+		cam_set_int(CAM_EXPOSURE_TIME, value > 0 ? value : 0);
+	else
+		return CAMERA_SET_INVALID;
+	return CAMERA_SET_OK;
 	}
 
-MMAL_STATUS_T
+  /* The flips the camera is configured with: hflip, vflip and a rotation of
+  |  180 (both flips). Called by camera_create().
+  */
+void
+camera_flips(int *hflip, int *vflip)
+	{
+	CameraParameter *param;
+	int             rotation;
+
+	param = mmalcam_config_parameter_get("hflip");
+	*hflip = config_boolean_value(param->arg);
+	param = mmalcam_config_parameter_get("vflip");
+	*vflip = config_boolean_value(param->arg);
+	param = mmalcam_config_parameter_get("rotation");
+	rotation = ((atoi(param->arg) % 360) / 90) * 90;
+	if (rotation == 180)
+		{
+		*hflip = !*hflip;
+		*vflip = !*vflip;
+		}
+	started_hflip = *hflip;
+	started_vflip = *vflip;
+	}
+
+  /* After hflip, vflip or rotation changed in the config table: restart the
+  |  camera when its configuration differs (not while it is being started).
+  */
+static void
+flips_apply(void)
+	{
+	int hflip, vflip, h0 = started_hflip, v0 = started_vflip;
+
+	if (in_camera_restart || h0 < 0)
+		return;
+	camera_flips(&hflip, &vflip);
+	started_hflip = h0;
+	started_vflip = v0;
+	if (hflip != h0 || vflip != v0)
+		{
+		in_camera_restart = TRUE;
+		camera_restart();
+		in_camera_restart = FALSE;
+		}
+	}
+
+int
 rotation_control_set(char *option, char *setting)
 	{
-	int				i,
-					value = atoi(setting);
-	MMAL_STATUS_T	status = MMAL_EINVAL;
+	CameraParameter *param;
+	int             value = atoi(setting);
 
 	value = ((value % 360 ) / 90) * 90;
-	for (i = 0; i < MAX_CAMERA_PORTS; ++i)
+	if (value == 90 || value == 270)
 		{
-		status = mmal_port_parameter_set_int32(camera.component->output[i],
-						MMAL_PARAMETER_ROTATION, value);
+		log_not_available(option, setting);	/* the ISP does not rotate by 90 */
+		return CAMERA_SET_INVALID;
 		}
-	return status;
+	param = mmalcam_config_parameter_get("rotation");
+	dup_string(&param->arg, setting);
+	flips_apply();
+	return CAMERA_SET_OK;
 	}
 
-MMAL_STATUS_T
+int
 flip_control_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_MIRROR_T mirror =
-                    {{MMAL_PARAMETER_MIRROR, sizeof(MMAL_PARAMETER_MIRROR_T)},
-                    MMAL_PARAM_MIRROR_NONE};
 	CameraParameter *param;
-	int             hflip = FALSE,
-	                vflip = FALSE;
-	int             i;
-	MMAL_STATUS_T   status = MMAL_EINVAL;
 
-	if (!strcmp(option, "hflip"))
-		{
-		hflip = config_boolean_value(setting);
-		if (!hflip)
-			setting = "off";	/* config transition */
-		param = mmalcam_config_parameter_get("hflip");
-		dup_string(&param->arg, setting);
-
-		param = mmalcam_config_parameter_get("vflip");
-		vflip = config_boolean_value(param->arg);
-		}
-	else
-		{
-		vflip = config_boolean_value(setting);
-		param = mmalcam_config_parameter_get("vflip");
-		dup_string(&param->arg, setting);
-
-		param = mmalcam_config_parameter_get("hflip");
-		hflip = config_boolean_value(param->arg);
-		}
-	if (hflip && vflip)
-		mirror.value = MMAL_PARAM_MIRROR_BOTH;
-	else if (hflip)
-		mirror.value = MMAL_PARAM_MIRROR_HORIZONTAL;
-	else if (vflip)
-		mirror.value = MMAL_PARAM_MIRROR_VERTICAL;
-
-	for (i = 0; i < MAX_CAMERA_PORTS; ++i)
-		if ((status = mmal_port_parameter_set(camera.component->output[i],
-				&mirror.hdr)) != MMAL_SUCCESS)
-			break;
-
-	return status;
+	if (!config_boolean_value(setting))
+		setting = "off";	/* config transition */
+	param = mmalcam_config_parameter_get(!strcmp(option, "hflip") ? "hflip" : "vflip");
+	dup_string(&param->arg, setting);
+	flips_apply();
+	return CAMERA_SET_OK;
 	}
 
 static boolean force_crop;
 
-MMAL_STATUS_T
+int
 crop_control_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_INPUT_CROP_T crop =
-			{{MMAL_PARAMETER_INPUT_CROP, sizeof(MMAL_PARAMETER_INPUT_CROP_T)}};
-	MMAL_STATUS_T				status = MMAL_EINVAL;
+	CcCrop	crop;
+	int		status = CAMERA_SET_INVALID;
 
-	if (sscanf(setting, "%d %d %d %d", &crop.rect.x, &crop.rect.y,
-				&crop.rect.width, &crop.rect.height) == 4)
-		status = mmal_port_parameter_set(camera.control_port, &crop.hdr);
+	if (cc_crop(setting, &crop) == 0)
+		{
+		cam_set_crop(&crop);
+		status = CAMERA_SET_OK;
+		}
 	if (option)
 		force_crop = TRUE;	/* crop command from FIFO, so force restoring */
 							/* zoom_percent from preset changes	*/
@@ -399,22 +288,18 @@ zoom_percent(int percent)
 	pikrellcam.zoom_percent_prev = percent;
 	}
 
-MMAL_STATUS_T
+int
 color_effect_set(char *option, char *setting)
 	{
-	MMAL_PARAMETER_COLOURFX_T colfx =
-			{{MMAL_PARAMETER_COLOUR_EFFECT,sizeof(colfx)}, 0, 0, 0};
-	char			enable[8];
-	MMAL_STATUS_T	status = MMAL_EINVAL;
+	char	enable[8];
+	int		u, v;
 
-	if (sscanf(setting, "%7s %d %d", enable, &colfx.u, &colfx.v) == 3)
-		{
-		colfx.enable = config_boolean_value(enable);
-		status = mmal_port_parameter_set(camera.control_port, &colfx.hdr);
-		}
-	return status;
+	if (sscanf(setting, "%7s %d %d", enable, &u, &v) != 3)
+		return CAMERA_SET_INVALID;
+	if (config_boolean_value(enable))
+		log_not_available(option, setting);
+	return CAMERA_SET_OK;
 	}
-
 
 /* ========================================== */
 
@@ -470,7 +355,7 @@ mmalcam_config_parameter_set(char *name, char *arg, boolean set_camera)
 	{
 	CameraParameter	*param;
 	boolean			found = FALSE;
-	MMAL_STATUS_T	status = MMAL_SUCCESS;
+	int				status = CAMERA_SET_OK;
 
 	for (param = &camera_parameters[0];
 				param < &camera_parameters[CAMERA_PARAMETERS_SIZE]; ++param)
@@ -480,23 +365,22 @@ mmalcam_config_parameter_set(char *name, char *arg, boolean set_camera)
 			found = TRUE;
 			if (set_camera)
 				status = (param->func)(name, arg);
-			if (status == MMAL_SUCCESS)
+			if (status == CAMERA_SET_OK)
 				dup_string(&param->arg, arg);		/* replace in config table */
 			break;
 			}
 		}
-	if (status != MMAL_SUCCESS)
+	if (status != CAMERA_SET_OK || !found)
 		log_printf("mmalcam_config_parameter_set: %s %s [%s]\n", name, arg,
-				!found ? "not found" :
-					(set_camera ? mmal_status[status] : "config set (not camera)"));
-	return (found && (status == MMAL_SUCCESS));
+				!found ? "not found" : "invalid setting");
+	return (found && (status == CAMERA_SET_OK));
 	}
 
 void
 mmalcam_config_parameters_set_camera(void)
 	{
 	CameraParameter		*param;
-	MMAL_STATUS_T		status;
+	int					status;
 
 	for (param = &camera_parameters[0];
 				param < &camera_parameters[CAMERA_PARAMETERS_SIZE]; ++param)
@@ -504,9 +388,9 @@ mmalcam_config_parameters_set_camera(void)
 		if (param->func)
 			{
 			status = (param->func)(param->name, param->arg);
-			if (status != MMAL_SUCCESS)
-				log_printf("mmalcam_all_parameter_set: %s %s  \t[%s]\n",
-							param->name, param->arg, mmal_status[status]);
+			if (status != CAMERA_SET_OK)
+				log_printf("mmalcam_all_parameter_set: %s %s  \t[invalid setting]\n",
+							param->name, param->arg);
 			}
 		}
 	}
@@ -919,7 +803,8 @@ static Config  config[] =
 	  "#",
 	"video_fps",      "24", FALSE, {.value = &pikrellcam.camera_adjust.video_fps},        config_value_int_set },
 
-	{ "# MP4Box output frames per second if video filename is a .mp4\n"
+	{ "# Output frames per second of the .mp4 files (made by ffmpeg; the name\n"
+	  "# is from MP4Box, which made them before).\n"
 	  "# If set non zero and different from video_fps, the final mp4 will\n"
 	  "# be a slow or fast motion video.\n"
 	  "# Normally leave this set to zero so it will track video_fps or set\n"

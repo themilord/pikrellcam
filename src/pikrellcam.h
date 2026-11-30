@@ -44,13 +44,6 @@
 #include <sys/time.h>
 #include <sys/types.h>
 
-#include "bcm_host.h"
-#include "interface/vcos/vcos.h"
-#include "interface/mmal/mmal.h"
-#include "interface/mmal/util/mmal_util.h"
-#include "interface/mmal/util/mmal_util_params.h"
-#include "interface/mmal/util/mmal_default_components.h"
-#include "interface/mmal/util/mmal_connection.h"
 
 #include <alsa/asoundlib.h>
 #include <lame/lame.h>
@@ -102,47 +95,16 @@ extern int h264_conn_status;
 #define SERVO_MAX_WIDTH	250
 
 
-  /* ------------------ MMAL Camera ---------------
+  /* ------------------ Camera ---------------
+  |  libcamera and the V4L2 encoders (mmalcam.c, camera_libcamera.cpp,
+  |  h264_v4l2.c). Of the MMAL camera objects two names are left: camera
+  |  (name: the sensor model) and still_jpeg_encoder (file: the still being
+  |  written, NULL when no still is in progress).
   */
-#define CAMERA_PREVIEW_PORT	0
-#define CAMERA_VIDEO_PORT	1
-#define CAMERA_CAPTURE_PORT	2
-#define	MAX_CAMERA_PORTS	3
-
-/* Still and video need at least 2 buffers.
-*/
-#define BUFFER_NUMBER_MIN		3
-
-
-/* A camera object is a RPi camera, encoder, resizer or splitter component
-|  and its associated data we need to manage.
-*/ 
 typedef struct
 	{
 	char				*name;
 	FILE				*file;
-
-	MMAL_COMPONENT_T	*component;
-	MMAL_PORT_T			*control_port;
-	MMAL_CONNECTION_T	*input_connection;
-
-	/* Record this objects output port if we are controlling its enable
-	|  and its buffer pool if we created its pool.
-	|  Maybe FIXME - what about a splitter with more than one output going
-	|      to a callback?  This struct can only handle A splitter with one
-	|      callback and the rest tunnel outs, or all tunnel outs.
-	*/
-	MMAL_PORT_T			*port_out;
-	MMAL_POOL_T			*pool_out;
-
-	/* If this camera object sends output data to a callback that will process
-	|  and then send the data back into a destination camera object input, we
-	|  record the destination port and pool in the sender object.  Then the
-	|  sender object passes itself as a user data pointer to the callback so
-	|  the callback can know who to send to.
-	*/
-	MMAL_PORT_T			*callback_port_in;
-	MMAL_POOL_T			*callback_pool_in;
 	}
 	CameraObject;
 
@@ -365,7 +327,7 @@ typedef struct
 	KeyFrame;
 
 
-#define	H264_MAX_HEADER_SIZE	29	/* Can be less */
+#include "h264_nal.h"	/* H264_MAX_HEADER_SIZE */
 
   /* While waiting for a video record to start, the h264 callback requests
   |  keyframes once per second so we can have second resolution on pre_capture
@@ -852,7 +814,7 @@ typedef struct
 	{
 	char			*name,
 					*arg;
-	MMAL_STATUS_T	(*func)();
+	int				(*func)(char *option, char *setting);	/* 0: set */
 	char			**camera_option;
 	}
 	CameraParameter;
@@ -885,46 +847,20 @@ extern PiKrellCam	pikrellcam;
 
 extern CameraObject	camera;
 extern CameraObject	still_jpeg_encoder;
-extern CameraObject	mjpeg_encoder;
-extern CameraObject	video_h264_encoder;
-extern CameraObject	stream_splitter;
-extern CameraObject	stream_resizer;
 
 extern VideoCircularBuffer video_circular_buffer;
 extern AudioCircularBuffer audio_circular_buffer;
 extern MotionFrame  motion_frame;
 extern TimeLapse	time_lapse;
 
-extern char  *mmal_status[];
-
 
 /* ========================== */
 
-boolean		out_port_callback(CameraObject *obj, int port_num,
-					void callback());
-boolean		ports_callback_connect(CameraObject *out, int port_num,
-					CameraObject *in, void callback());
-boolean		ports_tunnel_connect(CameraObject *out, int port_num,
-					CameraObject *in);
-boolean		h264_encoder_create(char *name, CameraObject *encoder,
-					MMAL_PORT_T *src_port);
-boolean		jpeg_encoder_create(char *name, CameraObject *encoder,
-					MMAL_PORT_T *src_port, int quality);
-boolean		splitter_create(char *name, CameraObject *splitter,
-					MMAL_PORT_T *src_port);
-boolean		resizer_create(char *name, CameraObject *resizer,
-					MMAL_PORT_T *src_port,
-					unsigned int resize_width, unsigned int resize_height);
-void		mjpeg_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer);
-void		I420_video_callback(MMAL_PORT_T *port,
-					MMAL_BUFFER_HEADER_T *buffer);
 boolean		still_capture(char *fname, boolean motion_still);
-void		still_jpeg_callback(MMAL_PORT_T *port,
-					MMAL_BUFFER_HEADER_T *buffer);
-void		video_h264_encoder_callback(MMAL_PORT_T *port,
-					MMAL_BUFFER_HEADER_T *mmalbuf);
+boolean		still_frame_capture(void);
 boolean		camera_create(void);
-void		camera_object_destroy(CameraObject *obj);
+void		camera_destroy(void);
+void		camera_flips(int *hflip, int *vflip);
 void		video_circular_buffer_init(void);
 void		start_video_thread(void);
 
@@ -1002,6 +938,7 @@ void	event_list_lock(void);
 void	event_list_unlock(void);
 void	event_remove(Event *event);
 boolean	event_remove_name(char *name);
+boolean		event_stop_name(char *name);
 void	event_process(void);
 void	event_motion_enable_cmd(char *cmd);
 void	event_motion_begin_cmd(char *cmd);

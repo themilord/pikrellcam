@@ -607,7 +607,7 @@ audio_retry_open(void)
 	if (acb->pcm || audio_mic_open(TRUE) || tries > 8)
 		{
 		tries = 0;
-		event_remove_name("audio retry open");
+		event_stop_name("audio retry open");	/* we are inside this event */
 		}
 	}
 

@@ -279,8 +279,12 @@ exec_command(char *command, char *arg, boolean wait, pid_t *pid, boolean do_log)
 		{
 		for (i = getdtablesize(); i > 2; --i)
 			close(i);
+		/* _exit, not exit: this child is a copy of the threaded pikrellcam;
+		|  exit() runs the atexit handler and libcamera's C++ destructors,
+		|  which wait forever on locks of threads that do not exist here
+		|  (a hung "pikrellcam" child, 2026-11-29). */
 		if (!wait && fork() > 0)
-			exit(0);
+			_exit(0);
 		execl("/bin/sh", "sh", "-c", cmd_line, NULL);
 		_exit (EXIT_FAILURE);
 		}
@@ -1024,6 +1028,28 @@ event_remove_name(char *name)
 		{
 		event_list = slist_remove(event_list, event);
 		free(event);
+		found = TRUE;
+		}
+	pthread_mutex_unlock(&event_mutex);
+	return found;
+	}
+
+  /* Ends a periodic event from inside its own function: event_remove_name()
+  |  there frees the event while event_process() still uses it after the call
+  |  (event->period, event->time, the list link). With period 0 the loop removes
+  |  it itself once the function returned. pikrellcam crashed (SEGV) this way
+  |  at "audio open retry: 9 of 8" when no microphone was there.
+  */
+boolean
+event_stop_name(char *name)
+	{
+	Event	*event;
+	boolean	found = FALSE;
+
+	pthread_mutex_lock(&event_mutex);
+	if ((event = event_find(name)) != NULL)
+		{
+		event->period = 0;
 		found = TRUE;
 		}
 	pthread_mutex_unlock(&event_mutex);

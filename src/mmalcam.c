@@ -18,15 +18,34 @@
 |  This file is part of PiKrellCam.
 */
 
-#include "pikrellcam.h"
-#include "mmal_status.h"
+/* The camera, the encoders and the frame paths on libcamera and V4L2 (this
+|  file kept its MMAL name so that its history stays in one place).
+|
+|  libcamera frame (camera_libcamera.cpp) --> camera_frame_handler():
+|    main  --(annotate drawn in)--> H.264 encoder /dev/video11 (h264_v4l2.c, dmabuf)
+|              --> video_h264_data(): circular buffer, recording (as the MMAL
+|                  video_h264_encoder_callback did)
+|              --> video_motion_vectors(): motion_frame_process() (the
+|                  callback's CODECSIDEINFO branch; patched bcm2835-codec)
+|          --> on a still request: copy --> still thread: JPEG --> still file
+|    lores --> preview copy, display_draw() --> mjpeg thread: JPEG --> mjpeg.jpg
+|
+|  The firmware did the annotate text, the preview resize and both JPEG
+|  encodes on the GPU; here the ISP does the resize (lores stream), the GPU's
+|  image encoder the JPEGs (/dev/video31, jpeg_v4l2.c; libjpeg-turbo in
+|  jpeg_enc.c when there is none), the CPU the text (annotate.c).
+*/
 
-CameraObject	camera;
-CameraObject	still_jpeg_encoder;
-CameraObject	mjpeg_encoder;
-CameraObject	video_h264_encoder;
-CameraObject	stream_splitter;		/* Currently not used in PiKrellCam */
-CameraObject	stream_resizer;
+#include "pikrellcam.h"
+#include "camera.h"
+#include "h264_v4l2.h"
+#include "h264_nal.h"
+#include "jpeg_enc.h"
+#include "jpeg_v4l2.h"
+#include "annotate.h"
+
+CameraObject	camera;				/* name: the sensor */
+CameraObject	still_jpeg_encoder;	/* file: the still being written */
 
 VideoCircularBuffer video_circular_buffer;
 
@@ -35,9 +54,9 @@ extern void	mjpeg_server_queue_put(char *data, int len);
 
 static boolean      motion_frame_event;
 
-#define	N_MJPEG_ENCODER_INPUT_BUFFERS	3
+#define	N_CAMERA_BUFFERS	6
 
-static pthread_mutex_t	mjpeg_encoder_frame_count_lock;
+static pthread_mutex_t	mjpeg_encoder_frame_count_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int		mjpeg_encoder_send_frame,
 						mjpeg_encoder_recv_frame,
 						mjpeg_preview_save_frame;
@@ -45,22 +64,34 @@ static unsigned int		mjpeg_encoder_send_frame,
 static pthread_t	video_write_thread_ref;
 static int			thread_ret = 1;
 
-  /* TODO: handle annotateV3
-  */
+static void		camera_destroy_at_exit(void);
+
+static CamConfig	cam_config;
+static boolean		camera_running,
+					exit_handler_set;
+
+
+/* ------------------------------------------------------------------------ */
+/* Annotate text (drawn by annotate.c, was MMAL_PARAMETER_ANNOTATE)          */
+
+static pthread_mutex_t	annotate_lock = PTHREAD_MUTEX_INITIALIZER;
+static char				annotate_text[256];
+static AnnotateStyle	annotate_style;
+static boolean			annotate_on,
+						annotate_frame_number;
+
 static void
 annotate_text_update(time_t t_annotate)
 	{
 	SList           *list;
 	AnnotateString  *annotate;
-	char            buf[MMAL_CAMERA_ANNOTATE_MAX_TEXT_LEN_V3];
+	char            buf[sizeof(annotate_text)];
 	char            *s;
-	int				R, G, B;
-	MMAL_PARAMETER_CAMERA_ANNOTATE_V3_T	mmal_annotate =
-	 		{{
-			MMAL_PARAMETER_ANNOTATE,
-			sizeof(MMAL_PARAMETER_CAMERA_ANNOTATE_V3_T)
-			}};
+	static boolean	motion_info_logged;
 
+	pthread_mutex_lock(&annotate_lock);
+	annotate_on = pikrellcam.annotate_enable;
+	pthread_mutex_unlock(&annotate_lock);
 	if (!pikrellcam.annotate_enable)
 		return;
 	buf[0] = '\0';
@@ -77,92 +108,121 @@ annotate_text_update(time_t t_annotate)
 		snprintf(buf, sizeof(buf), "%s", s);
 		free(s);
 		}
-	strcpy(mmal_annotate.text, buf);
-	mmal_annotate.enable = MMAL_TRUE;
-
-	mmal_annotate.show_shutter          = MMAL_FALSE;
-	mmal_annotate.show_analog_gain      = MMAL_FALSE;
-	mmal_annotate.show_lens             = MMAL_FALSE;
-	mmal_annotate.show_caf              = MMAL_FALSE;
-	mmal_annotate.show_motion           = pikrellcam.annotate_show_motion;
-	mmal_annotate.show_frame_num        = pikrellcam.annotate_show_frame;
-
-	mmal_annotate.custom_text_colour = MMAL_TRUE;
-	mmal_annotate.custom_text_Y = pikrellcam.annotate_text_brightness;
-	mmal_annotate.custom_text_U = 0x80;
-	mmal_annotate.custom_text_V = 0x80;
-
-	if (!strcmp(pikrellcam.annotate_text_background_color, "none"))
+	if (pikrellcam.annotate_show_motion && !motion_info_logged)
 		{
-		mmal_annotate.enable_text_background = MMAL_FALSE;
-		mmal_annotate.custom_background_colour = MMAL_FALSE;
+		/* The firmware's motion info in the text has no libcamera counterpart */
+		log_printf("annotate_show_motion: not available with libcamera\n");
+		motion_info_logged = TRUE;
 		}
-	else
-		{
-		s = pikrellcam.annotate_text_background_color;
-		if (*s == '#')
-			++s;
-		R = strtoul(s, &s, 16) & 0xffffff;
-		G = (R & 0xff00) >> 8;
-		B = R & 0xff;
-		R >>= 16;
 
-		mmal_annotate.custom_background_Y = R * 0.299 + G * 0.587 + B * 0.114;
-		mmal_annotate.custom_background_U = R * -0.168736 + G * -0.331264 + B * 0.500 + 128;
-		mmal_annotate.custom_background_V = R *	0.500 + G * -0.418688 + B * -0.081312 + 128;
-
-		mmal_annotate.enable_text_background = MMAL_TRUE;
-		mmal_annotate.custom_background_colour = MMAL_TRUE;
-		}
-	mmal_annotate.text_size = (uint8_t) pikrellcam.annotate_text_size;
-
-	if (mmal_port_parameter_set(camera.control_port, &mmal_annotate.hdr)
-			!= MMAL_SUCCESS)
-		printf("Could not set annotation");
+	pthread_mutex_lock(&annotate_lock);
+	snprintf(annotate_text, sizeof(annotate_text), "%s", buf);
+	annotate_frame_number = pikrellcam.annotate_show_frame;
+	annotate_style.text_height = pikrellcam.annotate_text_size;
+	annotate_style.text_y = (uint8_t) pikrellcam.annotate_text_brightness;
+	if (annotate_style_background(&annotate_style,
+				pikrellcam.annotate_text_background_color) < 0)
+		annotate_style.background = 0;
+	pthread_mutex_unlock(&annotate_lock);
 	}
 
+/* The annotate text and style for a frame; FALSE when there is none. */
+static boolean
+annotate_get(CamFrame *frame, char *text, size_t text_size, AnnotateStyle *style)
+	{
+	pthread_mutex_lock(&annotate_lock);
+	if (!annotate_on || !annotate_text[0])
+		{
+		pthread_mutex_unlock(&annotate_lock);
+		return FALSE;
+		}
+	if (annotate_frame_number)
+		snprintf(text, text_size, "%s %u", annotate_text, frame->sequence);
+	else
+		snprintf(text, text_size, "%s", annotate_text);
+	*style = annotate_style;
+	pthread_mutex_unlock(&annotate_lock);
+	return TRUE;
+	}
 
 static void
-camera_control_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
+annotate_frame(CamFrame *frame)
 	{
-	if (buffer->cmd != MMAL_EVENT_PARAMETER_CHANGED)
-		printf("camera_control_callback: event 0x%x\n", buffer->cmd);
+	char			text[sizeof(annotate_text) + 16];
+	AnnotateStyle	style;
 
-	/* Not doing anything with control buffer headers so just send them
-	|  back to the owner.
-	*/
-	mmal_buffer_header_release(buffer);
+	if (!annotate_get(frame, text, sizeof(text), &style))
+		return;
+	cam_sync(&frame->main, 1, 1);
+	annotate_draw(&frame->main.img, text, &style);
+	cam_sync(&frame->main, 0, 1);
 	}
 
-  /* Component port outputs that are not GPU side tunnel connected deliver
-  |  buffers to ARM side callbacks.  When a callback is done processing a
-  |  buffer sent by the GPU, call this to release the buffer back to the
-  |  port_out pool of the camera object sending the data.  Then get a buffer
-  |  out of the port_out pool (could be the same buffer we just released
-  |  into the pool) and return it to the sending port_out.
-  |  This keeps the sender port_out continuously supplied with buffers.
+  /* The firmware drew the annotate text into every camera output, so the web
+  |  page's live view had it too: draw it on the preview copy as well, at the
+  |  same size relative to the picture.
   */
 static void
-return_buffer_to_port(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
+annotate_preview(CamFrame *frame, I420Image *preview)
 	{
-	CameraObject			*obj = (CameraObject *) port->userdata;
-	MMAL_BUFFER_HEADER_T	*pooled_buffer;
-	MMAL_STATUS_T			status = MMAL_SUCCESS;
-	
-	/* Release the buffer so its reference count goes to zero which causes
-	|  it to be put back into its original pool.
-    */
-	mmal_buffer_header_release(buffer);
-	if (port->is_enabled)
+	char			text[sizeof(annotate_text) + 16];
+	AnnotateStyle	style;
+	int				th;
+
+	if (!annotate_get(frame, text, sizeof(text), &style))
+		return;
+	th = style.text_height > 0 ? style.text_height : 32;
+	style.text_height = th * preview->width / frame->main.img.width;
+	if (style.text_height < 8)
+		style.text_height = 8;
+	annotate_draw(preview, text, &style);
+	}
+
+
+/* ------------------------------------------------------------------------ */
+/* Copies of frames for the threads that encode JPEG                        */
+
+typedef struct
+	{
+	uint8_t		*data;
+	I420Image	img;
+	}
+	FrameCopy;
+
+/* A compact I420 copy (stride = width rounded up to 16, which the JPEG
+|  encoder reads). Returns 0, or -1 when out of memory. */
+static int
+frame_copy(FrameCopy *copy, CamPlanes *src)
+	{
+	int		w = src->img.width, h = src->img.height;
+	int		sy = (w + 15) & ~15, suv = sy / 2, row;
+	size_t	size = (size_t) sy * h + (size_t) suv * ((h + 1) / 2) * 2;
+
+	if (!copy->data || copy->img.width != w || copy->img.height != h)
 		{
-		pooled_buffer = mmal_queue_get(obj->pool_out->queue);
-		if (   !pooled_buffer
-		    || (status = mmal_port_send_buffer(port, pooled_buffer))
-						!= MMAL_SUCCESS
-		   )
-			printf("%s return_buffer_to_port (%p) failed.  Status: %s\n",
-						obj->name, pooled_buffer, mmal_status[status]);
+		free(copy->data);
+		copy->data = malloc(size);
+		if (!copy->data)
+			return -1;
 		}
+	copy->img.width = w;
+	copy->img.height = h;
+	copy->img.stride_y = sy;
+	copy->img.stride_uv = suv;
+	copy->img.y = copy->data;
+	copy->img.u = copy->data + (size_t) sy * h;
+	copy->img.v = copy->img.u + (size_t) suv * ((h + 1) / 2);
+
+	cam_sync(src, 1, 0);
+	for (row = 0; row < h; ++row)
+		memcpy(copy->img.y + (size_t) row * sy, src->img.y + (size_t) row * src->img.stride_y, w);
+	for (row = 0; row < (h + 1) / 2; ++row)
+		{
+		memcpy(copy->img.u + (size_t) row * suv, src->img.u + (size_t) row * src->img.stride_uv, w / 2);
+		memcpy(copy->img.v + (size_t) row * suv, src->img.v + (size_t) row * src->img.stride_uv, w / 2);
+		}
+	cam_sync(src, 0, 0);
+	return 0;
 	}
 
 
@@ -218,237 +278,366 @@ preview_save(void)
 	}
 
 
-  /* If video_fps is too high and strains GPU, resized frames to this
-  |  callback may be dropped.  Set debug_fps to 1 to check things... or
-  |  just watch the web mjpeg stream and see it slow down.
-  */
-void
-mjpeg_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
-	{
-	CameraObject			*data = (CameraObject *) port->userdata;
-	static struct timeval	timer;
-	int						n, utime;
-	boolean					do_preview_save;
-	static FILE				*file	= NULL;
-	static char				*fname_part;
-	static char				*tcp_buf;
-	static int				tcp_buf_offset;
 
+/* ------------------------------------------------------------------------ */
+/* JPEG: the GPU's image encoder (jpeg_v4l2.c, as MMAL's image_encode was),  */
+/* libjpeg-turbo (jpeg_enc.c) when there is none or it went wrong            */
+
+static volatile boolean	jpeg_hw_failed;		/* libjpeg until the camera restarts */
+
+  /* Encodes img with *hw, opened for the size of img when needed and then
+  |  kept for the next frame (keep) or closed. mmal_quality: the firmware Q
+  |  of the config (mjpeg_quality, still_quality).
+  |  On the Pi Zero W the GPU took 6 ms for the 800x601 preview and 20 ms for
+  |  a 1640x1232 still, libjpeg-turbo 60 and 250 ms of CPU (2026-11-30).
+  */
+static int
+jpeg_encode(JpegHw **hw, boolean keep, const I420Image *img, int mmal_quality,
+			const char *what, unsigned char **out, unsigned long *len)
+	{
+	int	quality = jpeg_quality_from_mmal(mmal_quality);
+	int	r = -1;
+
+	if (*hw && (jpeg_hw_width(*hw) != img->width || jpeg_hw_height(*hw) != img->height))
+		{
+		jpeg_hw_close(*hw);
+		*hw = NULL;
+		}
+	if (!*hw && !jpeg_hw_failed)
+		{
+		if ((*hw = jpeg_hw_open(NULL, img->width, img->height)) == NULL)
+			{
+			jpeg_hw_failed = TRUE;
+			log_printf("%s: no hardware JPEG encoder -> libjpeg (more CPU)\n", what);
+			}
+		else if (keep)
+			log_printf("%s: hardware JPEG encoder %dx%d, quality %d (libjpeg scale)\n",
+					what, img->width, img->height, quality);
+		}
+	if (*hw)
+		{
+		r = jpeg_hw_encode(*hw, img, quality, out, len);
+		if (r < 0)
+			{
+			log_printf("%s: hardware JPEG encode failed -> libjpeg\n", what);
+			jpeg_hw_failed = TRUE;
+			jpeg_hw_close(*hw);
+			*hw = NULL;
+			}
+		}
+	if (r < 0)
+		r = jpeg_encode_i420(img, quality, out, len);
+	if (!keep && *hw)
+		{
+		jpeg_hw_close(*hw);
+		*hw = NULL;
+		}
+	return r;
+	}
+
+
+/* ------------------------------------------------------------------------ */
+/* mjpeg preview (was the mjpeg_encoder component and mjpeg_callback)        */
+
+static pthread_t		mjpeg_thread;
+static pthread_mutex_t	mjpeg_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t	mjpeg_cond = PTHREAD_COND_INITIALIZER;
+static FrameCopy		preview_copy;
+static boolean			preview_busy,		/* the thread has preview_copy */
+						mjpeg_thread_started;
+
+/* One encoded preview frame: write mjpeg.jpg (via .part and rename, for the
+|  web page), feed the mjpeg tcp server, save a preview when asked.
+|  Was mjpeg_callback() at FRAME_END, with the whole JPEG in one piece. */
+static void
+mjpeg_frame_done(unsigned char *jpeg, unsigned long len)
+	{
+	static struct timeval	timer;
+	static char				*fname_part;
+	int						utime;
+	boolean					do_preview_save;
+	FILE					*file;
+	char					*tcp_buf;
 
 	if (!fname_part)
 		asprintf(&fname_part, "%s.part", pikrellcam.mjpeg_filename);
 
-	if (!tcp_buf)
-		tcp_buf = mjpeg_server_queue_get();
-
-	if (file && buffer->length > 0)
+	if ((tcp_buf = mjpeg_server_queue_get()) != NULL)
 		{
-		mmal_buffer_header_mem_lock(buffer);
-		n = fwrite(buffer->data, 1, buffer->length, file);
-		if (tcp_buf)
+		memcpy(tcp_buf, jpeg, len);
+		mjpeg_server_queue_put(tcp_buf, len);
+		}
+
+	pthread_mutex_lock(&mjpeg_encoder_frame_count_lock);
+	++mjpeg_encoder_recv_frame;
+	if (mjpeg_encoder_recv_frame > mjpeg_encoder_send_frame)
+		mjpeg_encoder_recv_frame = mjpeg_encoder_send_frame; /* should not happen */
+	do_preview_save = (mjpeg_preview_save_frame > 0
+		    && mjpeg_encoder_recv_frame >= mjpeg_preview_save_frame);
+	if (do_preview_save)
+		mjpeg_preview_save_frame = 0;
+	pthread_mutex_unlock(&mjpeg_encoder_frame_count_lock);
+
+	if (pikrellcam.debug_fps && (utime = micro_elapsed_time(&timer)) > 0)
+		printf("mjpeg_encoder fps %d\n", 1000000 / utime);
+
+	if ((file = fopen(fname_part, "w")) == NULL)
+		{
+		log_printf("mjpeg: could not open %s file. %m", fname_part);
+		return;
+		}
+	if (fwrite(jpeg, 1, len, file) != len)
+		{
+		log_printf("mjpeg: %s file write error.  %m\n", fname_part);
+		exit(1);
+		}
+	fclose(file);
+	rename(fname_part, pikrellcam.mjpeg_filename);
+
+	if (do_preview_save)
+		{
+		preview_save();
+		if (pikrellcam.do_thumb_convert)
+			thumb_convert();
+		pikrellcam.do_thumb_convert = FALSE;
+
+		if (pikrellcam.do_motion_still)
 			{
-			memcpy(tcp_buf + tcp_buf_offset, buffer->data, buffer->length);
-			tcp_buf_offset += buffer->length;
-			}
-		mmal_buffer_header_mem_unlock(buffer);
-		if (n != buffer->length)
-			{
-			log_printf("mjpeg_callback: %s file write error.  %m\n", data->name);
-			exit(1);
+			event_add("event_motion_still_capture", pikrellcam.t_now,
+					0, event_motion_still_capture, NULL);
+			pikrellcam.do_motion_still = FALSE;
 			}
 		}
-	if (buffer->flags & MMAL_BUFFER_HEADER_FLAG_FRAME_END)
+	}
+
+static void *
+mjpeg_thread_func(void *arg)
+	{
+	unsigned char	*jpeg;
+	unsigned long	len;
+	JpegHw			*hw = NULL;		/* kept: one preview size until a restart */
+
+	(void) arg;
+	pthread_mutex_lock(&mjpeg_lock);
+	for (;;)
 		{
-		if (tcp_buf)
+		while (!preview_busy)
+			pthread_cond_wait(&mjpeg_cond, &mjpeg_lock);
+		pthread_mutex_unlock(&mjpeg_lock);
+
+		if (jpeg_encode(&hw, TRUE, &preview_copy.img, pikrellcam.mjpeg_quality,
+					"mjpeg", &jpeg, &len) == 0)
 			{
-			mjpeg_server_queue_put(tcp_buf, tcp_buf_offset);
-			tcp_buf = NULL;
-			tcp_buf_offset = 0;
+			mjpeg_frame_done(jpeg, len);
+			free(jpeg);
 			}
+		else
+			log_printf("mjpeg: JPEG encode failed\n");
+
+		pthread_mutex_lock(&mjpeg_lock);
+		preview_busy = FALSE;
+		}
+	return NULL;
+	}
+
+  /* A lores frame for the preview: draw the OSD on a copy and hand it to the
+  |  mjpeg thread. Was I420_video_callback(); "stalled" is now: the thread is
+  |  still encoding the frame before.
+  */
+static void
+preview_frame(CamFrame *frame)
+	{
+	boolean	busy;
+
+	pthread_mutex_lock(&mjpeg_lock);
+	busy = preview_busy;
+	pthread_mutex_unlock(&mjpeg_lock);
+
+	if (!busy && frame_copy(&preview_copy, &frame->lores) == 0)
+		{
+		annotate_preview(frame, &preview_copy.img);
+		display_draw(preview_copy.img.y);
 
 		pthread_mutex_lock(&mjpeg_encoder_frame_count_lock);
-		++mjpeg_encoder_recv_frame;
-		if (mjpeg_encoder_recv_frame > mjpeg_encoder_send_frame)
-			mjpeg_encoder_recv_frame = mjpeg_encoder_send_frame; /* should not happen */
-		do_preview_save = (mjpeg_preview_save_frame > 0
-			    && mjpeg_encoder_recv_frame >= mjpeg_preview_save_frame);
-		if (do_preview_save)
-			mjpeg_preview_save_frame = 0; 
+		++mjpeg_encoder_send_frame;
+		if (pikrellcam.do_preview_save)
+			mjpeg_preview_save_frame = mjpeg_encoder_send_frame;
 		pthread_mutex_unlock(&mjpeg_encoder_frame_count_lock);
 
-		if (pikrellcam.debug_fps && (utime = micro_elapsed_time(&timer)) > 0)
-			printf("%s fps %d\n", data->name, 1000000 / utime);
-		if (file)
-			{
-			fclose(file);
-			file = NULL;
+		pikrellcam.do_preview_save = FALSE;
+		if (pikrellcam.mjpeg_stall_count > 0)
+			--pikrellcam.mjpeg_stall_count;
 
-			rename(fname_part, pikrellcam.mjpeg_filename);
-
-			if (do_preview_save)
-				{
-				preview_save();
-				if (pikrellcam.do_thumb_convert)
-					thumb_convert();
-				pikrellcam.do_thumb_convert = FALSE;
-
-				if (pikrellcam.do_motion_still)
-					{
-					event_add("event_motion_still_capture", pikrellcam.t_now,
-							0, event_motion_still_capture, NULL);
-					pikrellcam.do_motion_still = FALSE;
-					}
-				}
-			}
-		file = fopen(fname_part, "w");
-		if (!file)
-			log_printf("mjpeg_callback: could not open %s file. %m", fname_part);
+		pthread_mutex_lock(&mjpeg_lock);
+		preview_busy = TRUE;
+		pthread_cond_signal(&mjpeg_cond);
+		pthread_mutex_unlock(&mjpeg_lock);
 		}
-	return_buffer_to_port(port, buffer);
+	else
+		{
+		++pikrellcam.mjpeg_stall_count;
+		if (pikrellcam.do_preview_save)
+			log_printf("%s: encoder is stalled -> preview save delayed\n",
+					fname_base(pikrellcam.video_pathname));
+		if (pikrellcam.debug)
+			printf("mjpeg encoder stalled (%d) -> skipping preview frame.\n",
+				   pikrellcam.mjpeg_stall_count);
+		}
 	}
 
 
-void
-still_jpeg_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
-	{
-	CameraObject			*data = (CameraObject *) port->userdata;
-	int						n;
-	static int		bytes_written;
+/* ------------------------------------------------------------------------ */
+/* Stills and timelapse (was the camera capture port, still_jpeg_encoder and  */
+/* still_jpeg_callback). The still is the next video frame, at video size.    */
 
-	if (buffer->length && still_jpeg_encoder.file)
+static volatile boolean	still_frame_wanted;
+static FrameCopy		still_copy;
+
+  /* The still file is written: the events that still_jpeg_callback() ran at
+  |  FRAME_END.
+  */
+static void
+still_jpeg_done(int bytes_written)
+	{
+	fclose(still_jpeg_encoder.file);
+
+	if (pikrellcam.motion_still_capture_event)
+		motion_events_write(&motion_frame, MOTION_EVENTS_STILL, 0);
+
+	if (pikrellcam.still_capture_event)
 		{
-		mmal_buffer_header_mem_lock(buffer);
-		n = fwrite(buffer->data, 1, buffer->length, still_jpeg_encoder.file);
-		bytes_written += n;
-		mmal_buffer_header_mem_unlock(buffer);
-		if (n != buffer->length)
+		event_add("still capture command", pikrellcam.t_now, 0,
+				event_still_capture_cmd,
+				pikrellcam.on_still_capture_cmd);
+		if (pikrellcam.check_media_diskfree)
+			event_add("still diskfree percent", pikrellcam.t_now, 0,
+					event_still_diskfree_percent, PIKRELLCAM_STILL_SUBDIR);
+		}
+	else if (pikrellcam.timelapse_capture_event)
+		{
+		if (bytes_written > 0)
+			time_lapse.sequence += 1;
+		else if (pikrellcam.timelapse_jpeg_last)
 			{
-			log_printf("still_jpeg_callback: %s file write error.  %m\n", data->name);
+			unlink(pikrellcam.timelapse_jpeg_last);
+			dup_string(&pikrellcam.timelapse_jpeg_last, "failed");
+			}
+		if (pikrellcam.check_media_diskfree)
+			event_add("still diskfree percent", pikrellcam.t_now, 0,
+					event_still_diskfree_percent,
+					PIKRELLCAM_TIMELAPSE_SUBDIR);
+		}
+
+	pikrellcam.motion_still_capture_event = FALSE;
+	pikrellcam.still_capture_event = FALSE;
+	pikrellcam.timelapse_capture_event = FALSE;
+	pikrellcam.state_modified = TRUE;
+	still_jpeg_encoder.file = NULL;
+	}
+
+static void *
+still_thread_func(void *arg)
+	{
+	unsigned char	*jpeg;
+	unsigned long	len;
+	int				bytes_written = 0;
+	JpegHw			*hw = NULL;		/* only for this still: frees the GPU memory */
+
+	(void) arg;
+	if (jpeg_encode(&hw, FALSE, &still_copy.img, pikrellcam.camera_adjust.still_quality,
+				"still", &jpeg, &len) == 0)
+		{
+		bytes_written = (int) fwrite(jpeg, 1, len, still_jpeg_encoder.file);
+		free(jpeg);
+		if (bytes_written != (int) len)
+			{
+			log_printf("still: file write error.  %m\n");
 			exit(1);
 			}
 		}
-	if (buffer->flags & MMAL_BUFFER_HEADER_FLAG_FRAME_END)
-		{
-		fclose(still_jpeg_encoder.file);
-
-		if (pikrellcam.motion_still_capture_event)
-			motion_events_write(&motion_frame, MOTION_EVENTS_STILL, 0);
-
-		if (pikrellcam.still_capture_event)
-			{
-			event_add("still capture command", pikrellcam.t_now, 0,
-					event_still_capture_cmd,
-					pikrellcam.on_still_capture_cmd);
-			if (pikrellcam.check_media_diskfree)
-				event_add("still diskfree percent", pikrellcam.t_now, 0,
-						event_still_diskfree_percent, PIKRELLCAM_STILL_SUBDIR);
-			}
-		else if (pikrellcam.timelapse_capture_event)
-			{
-			if (bytes_written > 0)
-				time_lapse.sequence += 1;
-			else if (pikrellcam.timelapse_jpeg_last)
-				{
-				unlink(pikrellcam.timelapse_jpeg_last);
-				dup_string(&pikrellcam.timelapse_jpeg_last, "failed");
-				}
-			if (pikrellcam.check_media_diskfree)
-				event_add("still diskfree percent", pikrellcam.t_now, 0,
-						event_still_diskfree_percent,
-						PIKRELLCAM_TIMELAPSE_SUBDIR);
-			}
-
-		pikrellcam.motion_still_capture_event = FALSE;
-		pikrellcam.still_capture_event = FALSE;
-		pikrellcam.timelapse_capture_event = FALSE;
-		bytes_written = 0;
-		pikrellcam.state_modified = TRUE;
-		still_jpeg_encoder.file = NULL;
-		}
-	return_buffer_to_port(port, buffer);
+	else
+		log_printf("still: JPEG encode failed\n");
+	still_jpeg_done(bytes_written);
+	return NULL;
 	}
 
-
-  /* In pikrellcam, this callback receives resized I420 frames before
-  |  sending them on to a jpeg encoder component which generates the
-  |  mjpeg.jpg stream image.  Here we send the frame data to the motion display
-  |  routine for possible drawing of region outlines, motion vectors
-  |  and/or various status text.  Motion detection was done in the h264
-  |  callback and a flag is set there so these two paths can be synchronized
-  |  so motion vectors can be drawn on the right frame.
-  */
-void
-I420_video_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
+static void
+still_frame(CamFrame *frame)
 	{
-	CameraObject          *obj = (CameraObject *) port->userdata;
-	MMAL_BUFFER_HEADER_T  *buffer_in;
-	static struct timeval timer;
-	int                   utime;
+	pthread_t	thread;
 
-	if (buffer->length > 0 && motion_frame_event)
+	still_frame_wanted = FALSE;
+	if (!still_jpeg_encoder.file)
+		return;
+	if (frame_copy(&still_copy, &frame->main) < 0
+	    || pthread_create(&thread, NULL, still_thread_func, NULL) != 0)
 		{
-		motion_frame_event = FALSE;
-
-		if (obj->callback_port_in && obj->callback_pool_in)
-			{
-			buffer_in = mmal_queue_get(obj->callback_pool_in->queue);
-			if (   buffer_in
-			    && obj->callback_port_in->buffer_size >= buffer->length
-			   )
-				{
-				mmal_buffer_header_mem_lock(buffer);
-				memcpy(buffer_in->data, buffer->data, buffer->length);
-				buffer_in->length = buffer->length;
-				mmal_buffer_header_mem_unlock(buffer);
-				display_draw(buffer_in->data);
-
-				mmal_port_send_buffer(obj->callback_port_in, buffer_in);
-
-				pthread_mutex_lock(&mjpeg_encoder_frame_count_lock);
-				++mjpeg_encoder_send_frame;
-				if (pikrellcam.do_preview_save)
-					mjpeg_preview_save_frame = mjpeg_encoder_send_frame;
-				pthread_mutex_unlock(&mjpeg_encoder_frame_count_lock);
-
-				pikrellcam.do_preview_save = FALSE;
-				if (pikrellcam.mjpeg_stall_count > 0)
-					--pikrellcam.mjpeg_stall_count;
-				if (buffer->flags & MMAL_BUFFER_HEADER_FLAG_FRAME_END)
-					{
-					if (pikrellcam.debug_fps && (utime = micro_elapsed_time(&timer)) > 0)
-						printf("%s fps %d\n", obj->name, 1000000 / utime);
-					}
-				}
-			else	/* buffer_in NULL means all encoder input buffers are
-					|  still in use, so mjpeg encoder is stalled.
-					*/
-				{
-				++pikrellcam.mjpeg_stall_count;
-				if (pikrellcam.do_preview_save)
-					log_printf("%s: encoder is stalled -> preview save delayed\n",
-							fname_base(pikrellcam.video_pathname));
-
-				pthread_mutex_lock(&mjpeg_encoder_frame_count_lock);
-				if (mjpeg_encoder_send_frame
-					> mjpeg_encoder_recv_frame + N_MJPEG_ENCODER_INPUT_BUFFERS)
-					{
-					/* Means a mjpeg conversion got lost in the encoder.
-					|  Probably should not happen.
-					*/
-					mjpeg_encoder_recv_frame = mjpeg_encoder_send_frame
-								- N_MJPEG_ENCODER_INPUT_BUFFERS;
-					}
-				pthread_mutex_unlock(&mjpeg_encoder_frame_count_lock);
-
-				if (pikrellcam.debug)
-					printf("mjpeg encoder stalled (%d) -> skipping preview frame.\n",
-						   pikrellcam.mjpeg_stall_count);
-				}
-			}
+		log_printf("still: no memory or thread\n");
+		still_jpeg_done(0);
+		return;
 		}
-	return_buffer_to_port(port, buffer);
+	pthread_detach(thread);
 	}
 
+  /* still_capture() and timelapse_capture() opened still_jpeg_encoder.file:
+  |  the next frame goes into it.
+  */
+boolean
+still_frame_capture(void)
+	{
+	if (!camera_running)
+		return FALSE;
+	still_frame_wanted = TRUE;
+	return TRUE;
+	}
+
+
+/* ------------------------------------------------------------------------ */
+/* Frames from the camera                                                    */
+
+static void
+camera_frame_handler(CamFrame *frame)
+	{
+	static int	preview_count;
+	boolean		do_preview;
+
+	annotate_frame(frame);
+
+	if (still_frame_wanted)
+		still_frame(frame);
+
+	/* The preview frames are the ones the motion vectors were just processed
+	|  for (motion_frame_event, set in video_motion_vectors()), so that the OSD
+	|  draws them on the right frame. Without vectors: every mjpeg_divider-th.
+	*/
+	if (h264_vectors_active())
+		{
+		do_preview = motion_frame_event;
+		motion_frame_event = FALSE;
+		}
+	else
+		{
+		do_preview = (++preview_count >= pikrellcam.mjpeg_divider);
+		if (do_preview)
+			preview_count = 0;
+		}
+	if (do_preview)
+		preview_frame(frame);
+
+	if (h264_encode(frame->index, frame->main.fd, frame->main.offset,
+				frame->main.length, frame->timestamp_us, frame) < 0)
+		cam_release(frame);
+	}
+
+static void
+h264_input_done(void *token)
+	{
+	cam_release((CamFrame *) token);
+	}
+
+
+/* ------------------------------------------------------------------------ */
+/* H.264 data and motion vectors (was video_h264_encoder_callback)            */
 
 void
 video_circular_buffer_init()
@@ -551,36 +740,64 @@ start_video_thread(void)
 					video_write_thread, NULL);
 	}
 
-static void
-h264_header_save(MMAL_BUFFER_HEADER_T *mmalbuf)
+static boolean
+h264_header_save(const uint8_t *data, int len)
 	{
 	VideoCircularBuffer *vcb = &video_circular_buffer;
 
-	if (vcb->h264_header_position + mmalbuf->length > H264_MAX_HEADER_SIZE)
-		log_printf("h264 header bytes error.\n");
+	if (vcb->h264_header_position + len > H264_MAX_HEADER_SIZE)
+		{
+		log_printf("h264 header bytes error (%d bytes).\n", len);
+		return FALSE;
+		}
 	else
 		{
 		/* Save header bytes to write to .mp4 video files
 		*/
-		mmal_buffer_header_mem_lock(mmalbuf);
-		memcpy(vcb->h264_header + vcb->h264_header_position,
-					mmalbuf->data, mmalbuf->length);
-		mmal_buffer_header_mem_unlock(mmalbuf);
-		vcb->h264_header_position += mmalbuf->length;
+		memcpy(vcb->h264_header + vcb->h264_header_position, data, len);
+		vcb->h264_header_position += len;
 		}
+	return TRUE;
 	}
 
-void
-video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
+static int	vectors_fps_count;
+
+static void
+video_motion_vectors(const uint8_t *data, int len, uint64_t pts)
+	{
+	VideoCircularBuffer *vcb = &video_circular_buffer;
+	int					n;
+
+	(void) pts;
+	pthread_mutex_lock(&vcb->mutex);
+	if (vcb->state == VCB_STATE_RESTARTING)
+		vectors_fps_count = 0;
+	else if (++vectors_fps_count >= pikrellcam.mjpeg_divider)
+		{
+		motion_frame_event = TRUE;		/* synchronize with the preview frame */
+		vectors_fps_count = 0;
+		/* motion_frame is one macroblock row taller than the encoder's
+		|  vectors when the height is a multiple of 16 */
+		n = len < motion_frame.vectors_size ? len : motion_frame.vectors_size;
+		memcpy(motion_frame.vectors, data, n);
+		if (n < motion_frame.vectors_size)
+			memset((char *) motion_frame.vectors + n, 0, motion_frame.vectors_size - n);
+		motion_frame_process(vcb, &motion_frame);
+		}
+	pthread_mutex_unlock(&vcb->mutex);
+	}
+
+static void
+video_h264_data(const uint8_t *data, int len, int keyframe, uint64_t pts)
 	{
 	VideoCircularBuffer *vcb = &video_circular_buffer;
 	AudioCircularBuffer	*acb = &audio_circular_buffer;
 	MotionFrame		*mf = &motion_frame;
 	KeyFrame		*kf;
-	int				i, end_space, t_elapsed, audio_head;
+	int				i, end_space, t_elapsed, audio_head, header_len;
 	int				t_usec, dt_frame;
 	boolean			force_stop, pending_loop_stop = FALSE;
-	static int		fps_count, pause_frame_count_adjust;
+	static int		pause_frame_count_adjust;
 	static time_t	t_sec, t_prev;
 	uint64_t		t64_now;
 	static int		t_annotate, t_key_frame;
@@ -588,25 +805,30 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 	static uint64_t	t0_stc, pts_prev, cur_pts;
 	static boolean	prev_pause;
 
-	if (vcb->state == VCB_STATE_RESTARTING)
+	/* SPS / PPS come in front of the first key frame: keep them as the header
+	|  (MMAL sent them in a CONFIG buffer of their own).
+	*/
+	if (keyframe && vcb->h264_header_position == 0
+	    && (header_len = h264_header_length(data, len)) > 0
+	    && h264_header_save(data, header_len))
 		{
-		if (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_CONFIG)
-			h264_header_save(mmalbuf);
-		fps_count = 0;
-		return_buffer_to_port(port, mmalbuf);
-		return;
+		/* saved: the files get it from vcb->h264_header; else it stays in the stream */
+		data += header_len;
+		len -= header_len;
 		}
+	if (vcb->state == VCB_STATE_RESTARTING || len <= 0)
+		return;
 
 	vcb->t_cur = pikrellcam.t_now;
 	audio_head = acb->head;
 
-	if (mmalbuf->pts > 0 && mmalbuf->pts != MMAL_TIME_UNKNOWN)
+	if (pts > 0)
 		{
-		cur_pts = mmalbuf->pts;
+		cur_pts = pts;
 		if (pikrellcam.t_now > tv.tv_sec + 10)
 			{	/* Rarely, but time skew can change if ntp updates. */
 			gettimeofday(&tv, NULL);
-			mmal_port_parameter_get_uint64(port, MMAL_PARAMETER_SYSTEM_TIME, &t0_stc);
+			t0_stc = cam_clock_us();	/* the clock of the frame timestamps */
 			t0_stc = (uint64_t) tv.tv_sec * 1000000LL + (uint64_t) tv.tv_usec - t0_stc;
 			}
 
@@ -617,7 +839,7 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 		|  Key frames can be delivered one frame after a request, so request
 		|  within 1 1/2 frames before second time transitions.
 		*/
-		t64_now = t0_stc + mmalbuf->pts;
+		t64_now = t0_stc + pts;
 		t_sec = (int) (t64_now / 1000000LL);
 		t_usec = (int) (t64_now % 1000000LL);
 		dt_frame = 1000000 / pikrellcam.camera_adjust.video_fps;
@@ -641,10 +863,9 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 		   )
 			{
 			t_key_frame = t_sec;
-			mmal_port_parameter_set_boolean(port,
-						MMAL_PARAMETER_VIDEO_REQUEST_I_FRAME, 1);
+			h264_request_keyframe();
 			}
-//		if (   (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_KEYFRAME)
+//		if (   keyframe
 //		         && vcb->t_cur < t_sec
 //		        )
 			vcb->t_cur = t_sec;
@@ -652,23 +873,8 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 
 	pthread_mutex_lock(&vcb->mutex);
 
-	if (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_CONFIG)
-		h264_header_save(mmalbuf);
-	else if (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_CODECSIDEINFO)
 		{
-		if (++fps_count >= pikrellcam.mjpeg_divider)
-			{
-			motion_frame_event = TRUE;		/* synchronize with i420 callback */
-			fps_count = 0;
-			mmal_buffer_header_mem_lock(mmalbuf);
-			memcpy(motion_frame.vectors, mmalbuf->data, motion_frame.vectors_size);
-			mmal_buffer_header_mem_unlock(mmalbuf);
-			motion_frame_process(vcb, &motion_frame);
-			}
-		}
-	else
-		{
-		if (  (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_KEYFRAME)
+		if (  (keyframe)
 		    && !vcb->in_keyframe
 		   )
 			{
@@ -695,10 +901,10 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 				{
 				vcb->tail = vcb->head;
 				audio_buffer_set_record_head_tail(acb, audio_head, audio_head);
-				pts_prev = mmalbuf->pts;
+				pts_prev = pts;
 				}
 			kf->t_frame = vcb->t_cur;
-			kf->frame_pts = mmalbuf->pts;
+			kf->frame_pts = pts;
 			while (vcb->t_cur - vcb->key_frame[vcb->pre_frame_index].t_frame
 						 > pikrellcam.motion_times.pre_capture)
 				{
@@ -710,10 +916,9 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 		if (vcb->cur_frame_index < 0)
 			{
 			pthread_mutex_unlock(&vcb->mutex);
-			return_buffer_to_port(port, mmalbuf);
 			return;
 			}
-		if (mmalbuf->flags & MMAL_BUFFER_HEADER_FLAG_FRAME_END)
+		if (TRUE /* one frame per buffer */)
 			{
 			vcb->in_keyframe = FALSE;
 			i = vcb->pre_frame_index; 
@@ -812,26 +1017,24 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 
 		/* Save video data into the circular buffer.
 		*/
-		mmal_buffer_header_mem_lock(mmalbuf);
 		end_space = vcb->size - vcb->head;
-		if (mmalbuf->length <= end_space)
+		if (len <= end_space)
 			{
-			memcpy(vcb->data + vcb->head, mmalbuf->data, mmalbuf->length);
+			memcpy(vcb->data + vcb->head, data, len);
 			if(h264_conn_status == H264_TCP_SEND_DATA) 
-				tcp_send_h264_data("data 1",vcb->data + vcb->head, mmalbuf->length);
+				tcp_send_h264_data("data 1",vcb->data + vcb->head, len);
 			}
 		else
 			{
-			memcpy(vcb->data + vcb->head, mmalbuf->data, end_space);
-			memcpy(vcb->data, mmalbuf->data + end_space, mmalbuf->length - end_space);
+			memcpy(vcb->data + vcb->head, data, end_space);
+			memcpy(vcb->data, data + end_space, len - end_space);
 			if (h264_conn_status == H264_TCP_SEND_DATA) 
       			{
 				tcp_send_h264_data("data 2",vcb->data + vcb->head, end_space);
-				tcp_send_h264_data("data 3",vcb->data, mmalbuf->length - end_space);
+				tcp_send_h264_data("data 3",vcb->data, len - end_space);
 				}
 			}
-		vcb->head = (vcb->head + mmalbuf->length) % vcb->size;
-		mmal_buffer_header_mem_unlock(mmalbuf);
+		vcb->head = (vcb->head + len) % vcb->size;
 
 		/* And write video data to a video file according to record state.
 		|  Record time limit (if any) does not include pre capture times or
@@ -857,8 +1060,8 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 			}
 		if (vcb->state & VCB_STATE_LOOP_RECORD)
 			{
-			if (mmalbuf->pts > 0)
-				vcb->last_pts = mmalbuf->pts;
+			if (pts > 0)
+				vcb->last_pts = pts;
 			vcb->video_frame_count = vcb->frame_count;
 			audio_buffer_set_record_head(acb, audio_head);
 //			video_buffer_write(vcb);
@@ -869,13 +1072,13 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 			{
 			if (!vcb->pause)
 				{
-				if (mmalbuf->pts > 0)
+				if (pts > 0)
 					{
 					if (pts_prev > 0)
-						vcb->last_pts += mmalbuf->pts - pts_prev;
+						vcb->last_pts += pts - pts_prev;
 					else
-						vcb->last_pts = mmalbuf->pts;
-					pts_prev = mmalbuf->pts;
+						vcb->last_pts = pts;
+					pts_prev = pts;
 					}
 				i = 0;
 				if (prev_pause)
@@ -924,8 +1127,8 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 			*/
 			if (vcb->t_cur <= pikrellcam.motion_sync_time)
 				{
-				if (mmalbuf->pts > 0)
-					vcb->last_pts = mmalbuf->pts;
+				if (pts > 0)
+					vcb->last_pts = pts;
 				vcb->video_frame_count = vcb->frame_count;
 				vcb->record_hold = FALSE;
 //				video_buffer_write(vcb);
@@ -946,522 +1149,104 @@ video_h264_encoder_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *mmalbuf)
 			}
 		}
 	pthread_mutex_unlock(&vcb->mutex);
-	return_buffer_to_port(port, mmalbuf);
-	}
-
-static void
-video_format_set(MMAL_ES_FORMAT_T *format,
-			uint32_t encoding, uint32_t encoding_variant,
-			int width, int height, int fr_num, int fr_den)
-	{
-	MMAL_VIDEO_FORMAT_T	*video_format = &format->es->video;
-
-	if (encoding)
-		format->encoding = encoding;
-	if (encoding_variant)
-		format->encoding_variant = encoding_variant;
-
-	video_format->width  = width;
-	video_format->height = height;
-	video_format->crop.x = 0;
-	video_format->crop.y = 0;
-	video_format->crop.width  = width;
-	video_format->crop.height = height;
-	if (fr_den > 0)
-		{
-		video_format->frame_rate.num = fr_num;	/* Frame rate numerator		*/
-		video_format->frame_rate.den = fr_den;	/* Frame rate denominator	*/
-		}
-	}
-
-  /* This is a camera path endpoint callback setup for GPU encoder data
-  |  to the ARM.  The callback should handle final disposition of encoder data.
-  */
-boolean
-out_port_callback(CameraObject *obj, int port_num, void callback())
-	{
-	MMAL_PORT_T		*port;
-	MMAL_STATUS_T	status;
-	char			*msg = "mmal_port_enable";
-	int				i, n;
-
-	if (!obj->component)
-		return FALSE;
-	port = obj->component->output[port_num];
-
-	/* Create an initial queue of buffers for the output port.
-	|  FIXME? Can't handle callbacks for more than one splitter port
-	|  because I only have one pool_out per component.
-	*/
-	if (!obj->pool_out)
-		{
-		if ((obj->pool_out = mmal_port_pool_create(port,
-						port->buffer_num, port->buffer_size)) == NULL)
-			{
-			log_printf("out_port_callback %s: mmal_port_pool_create failed.\n",
-						obj->name);
-			return FALSE;
-			}
-		}
-
-	/* Connect the callback and initialize buffer pool of data that will
-	|  be sent to the callback.
-	*/
-	if ((status = mmal_port_enable(port, callback)) == MMAL_SUCCESS)
-		{
-		obj->port_out = port;
-		port->userdata = (struct MMAL_PORT_USERDATA_T *) obj;
-
-		/* Send all buffers in the created queue to the GPU output port.
-		|  These buffers will then be delivered back to the ARM with filled
-		|  GPU data via the above callback where we can process the data
-		|  and then resend the buffer back to the port to be refilled.
-		*/
-		msg = "mmal_port_send_buffer";
-		n = mmal_queue_length(obj->pool_out->queue);
-		for (i = 0; i < n; ++i)
-			{
-			status = mmal_port_send_buffer(port,
-							mmal_queue_get(obj->pool_out->queue));
-			if (status != MMAL_SUCCESS)
-				break;
-			}
-		}
-	if (status != MMAL_SUCCESS)
-		{
-		log_printf("out_port_callback %s: %s failed.  Status %s\n",
-						obj->name, msg, mmal_status[status]);
-		return FALSE;
-		}
-	return TRUE;
 	}
 
 
-static boolean
-component_create_check(CameraObject *obj, MMAL_STATUS_T status, char *msg)
-	{
-	if (status != MMAL_SUCCESS)
-		{
-		log_printf("%s: %s in create failed.  Status: %s\n",
-					obj->name, msg, mmal_status[status]);
-		if (obj->component)
-			mmal_component_destroy(obj->component);
-		obj->component = NULL;
-		}
-	return obj->component ? TRUE : FALSE;
-	}
-
-boolean
-resizer_create(char *name, CameraObject *resizer, MMAL_PORT_T *src_port,
-				unsigned int resize_width, unsigned int resize_height)
-	{
-	MMAL_PORT_T		 	*in_port, *out_port;
-	MMAL_STATUS_T	 	status;
-	char				*msg = "mmal_component_create";
-
-	resizer->name = name;
-	status = mmal_component_create("vc.ril.resize", &resizer->component);
-	if (status == MMAL_SUCCESS)
-		{
-		in_port = resizer->component->input[0];
-		out_port = resizer->component->output[0];
-
-		mmal_format_copy(in_port->format, src_port->format);
-		in_port->buffer_num = out_port->buffer_num = BUFFER_NUMBER_MIN;
-
-		msg = "mmal_port_format_commit(in_port)";
-		if ((status = mmal_port_format_commit(in_port)) == MMAL_SUCCESS)
-			{
-			mmal_format_copy(out_port->format, in_port->format);
-			video_format_set(out_port->format, 0 , 0,
-						resize_width, resize_height, 0, 0);
-			msg = "mmal_port_format_commit(out_port)";
-			status = mmal_port_format_commit(out_port);
-			}
-		}
-	return component_create_check(resizer, status, msg);
-	}
-
-boolean
-splitter_create(char *name, CameraObject *splitter, MMAL_PORT_T *src_port)
-	{
-	MMAL_PORT_T		 *in_port, *out_port;
-	MMAL_STATUS_T	 status;
-	char			*msg = "mmal_component_create";
-	int				i;
-
-	splitter->name = name;
-	if ((status = mmal_component_create(MMAL_COMPONENT_DEFAULT_VIDEO_SPLITTER,
-						&splitter->component)) == MMAL_SUCCESS)
-		{
-		in_port = splitter->component->input[0];
-		mmal_format_copy(in_port->format, src_port->format);
-		in_port->buffer_num = BUFFER_NUMBER_MIN;
-		msg = "mmal_port_format_commit(in_port)";
-		if ((status = mmal_port_format_commit(in_port)) == MMAL_SUCCESS)
-			{
-			msg = "mmal_port_format_commit(out_port)";
-			for (i = 0; i < splitter->component->output_num; ++i)
-				{
-				out_port = splitter->component->output[i];
-				out_port->buffer_num = BUFFER_NUMBER_MIN;
-				mmal_format_copy(out_port->format, in_port->format);
-				status = mmal_port_format_commit(out_port);
-				if (status != MMAL_SUCCESS)
-					break;
-				}
-			}
-		}
-	return component_create_check(splitter, status, msg);
-	}
+/* ------------------------------------------------------------------------ */
+/* Start and stop (were camera_create / camera_object_destroy and the        */
+/* component connections in camera_start)                                    */
 
 boolean
 camera_create(void)
 	{
-	MMAL_PORT_T			*port;
-	MMAL_STATUS_T		status;
-	MMAL_COMPONENT_T	*camera_info;
-	char				*msg   = "mmal_component_create";
+	char		model[64];
+	H264Config	h264;
 
-	if ((status = mmal_component_create(MMAL_COMPONENT_DEFAULT_CAMERA,
-					&camera.component)) == MMAL_SUCCESS)
-		{
-		msg = "mmal_port_enable";
-		camera.control_port = camera.component->control;
-		status = mmal_port_enable(camera.control_port,
-							camera_control_callback);
-		}
-	if (status != MMAL_SUCCESS)
-		{
-		log_printf("camera_component_create: %s failed. Status: %s\n",
-						msg, mmal_status[status]);
-		if (camera.component)
-			mmal_component_destroy(camera.component);
+	if (cam_init(model, sizeof(model), &pikrellcam.camera_width_max,
+				&pikrellcam.camera_height_max) < 0)
 		return FALSE;
-		}
-
-	camera.name = strdup("ov5647");		// default to V1
-	pikrellcam.camera_width_max  = 2592;
-	pikrellcam.camera_height_max = 1944;
-
-	if ((status = mmal_component_create(MMAL_COMPONENT_DEFAULT_CAMERA_INFO,
-					&camera_info)) == MMAL_SUCCESS)
-		{
-		MMAL_PARAMETER_CAMERA_INFO_T	param;
-
-		param.hdr.id = MMAL_PARAMETER_CAMERA_INFO;
-		param.hdr.size = sizeof(param);
-		status = mmal_port_parameter_get(camera_info->control, &param.hdr);
-		if (status == MMAL_SUCCESS)
-			{
-			free(camera.name);
-			camera.name = strdup(param.cameras[0].camera_name);
-			pikrellcam.camera_width_max = (int) param.cameras[0].max_width;
-			pikrellcam.camera_height_max = (int) param.cameras[0].max_height;
-			}
-		mmal_component_destroy(camera_info);
-		}
+	dup_string(&camera.name, model);
 	log_printf("camera info: %s  max width: %d  max height: %d\n",
 				camera.name,
 				pikrellcam.camera_width_max, pikrellcam.camera_height_max);
 
 	video_circular_buffer.h264_header_position = 0;
+	jpeg_hw_failed = FALSE;		/* try the GPU's JPEG encoder again */
 
-	MMAL_PARAMETER_CAMERA_CONFIG_T camera_config =
-		{
-		{ MMAL_PARAMETER_CAMERA_CONFIG, sizeof(camera_config) },
-		.max_stills_w        = pikrellcam.camera_config.still_width,
-		.max_stills_h        = pikrellcam.camera_config.still_height,
-		.stills_yuv422       = 0,
-		.one_shot_stills     = 1,
-		.max_preview_video_w = pikrellcam.camera_config.video_width,
-		.max_preview_video_h = pikrellcam.camera_config.video_height,
-		.num_preview_video_frames = 3,
-		.stills_capture_circular_buffer_height = 0,
-		.fast_preview_resume = 0,
-		.use_stc_timestamp   = MMAL_PARAM_TIMESTAMP_MODE_RAW_STC
-		};
-	mmal_port_parameter_set(camera.control_port, &camera_config.hdr);
+	memset(&cam_config, 0, sizeof(cam_config));
+	cam_config.video_width = pikrellcam.camera_config.video_width;
+	cam_config.video_height = pikrellcam.camera_config.video_height;
+	cam_config.fps = pikrellcam.camera_adjust.video_fps;
+	cam_config.lores_width = pikrellcam.mjpeg_width;
+	cam_config.lores_height = pikrellcam.mjpeg_height;
+	camera_flips(&cam_config.hflip, &cam_config.vflip);
+	cam_config.n_buffers = N_CAMERA_BUFFERS;
 
-	/* Use I420 encoding for the preview port.  We will draw on its luminance
-	|  data to get our OSD.
-	|  I420 is yuv4:2:0 (mpeg1 2:1 horizontal and vertical chroma downsample).
-	|
-	|  From the raspi forums: OPAQUE encoding is recommended for the video
-	|  and capture port connections to video encoders to reduce GPU loading.
-	*/
-	port = camera.component->output[CAMERA_PREVIEW_PORT];
-	video_format_set(port->format, MMAL_ENCODING_I420, 0,
-				pikrellcam.camera_config.video_width,
-				pikrellcam.camera_config.video_height,
-				pikrellcam.camera_adjust.video_fps, 1);
-	msg = "mmal_port_format_commit(PREVIEW)";
-	if ((status = mmal_port_format_commit(port)) == MMAL_SUCCESS)
+	if (cam_start(&cam_config, camera_frame_handler) < 0)
+		return FALSE;
+	if (   cam_config.video_width != pikrellcam.camera_config.video_width
+	    || cam_config.video_height != pikrellcam.camera_config.video_height
+	    || cam_config.lores_width != pikrellcam.mjpeg_width
+	    || cam_config.lores_height != pikrellcam.mjpeg_height)
 		{
-		port = camera.component->output[CAMERA_VIDEO_PORT];
-		video_format_set(port->format,
-					MMAL_ENCODING_OPAQUE, MMAL_ENCODING_I420,
-					pikrellcam.camera_config.video_width,
-					pikrellcam.camera_config.video_height,
-					pikrellcam.camera_adjust.video_fps, 1);
-		msg = "mmal_port_format_commit(VIDEO)";
-		if ((status = mmal_port_format_commit(port)) == MMAL_SUCCESS)
-			{
-			msg = "CAPTURE";
-			port = camera.component->output[CAMERA_CAPTURE_PORT];
-			video_format_set(port->format,
-						MMAL_ENCODING_OPAQUE, MMAL_ENCODING_I420,
-						pikrellcam.camera_config.still_width,
-						pikrellcam.camera_config.still_height,
-						0, 1);
-			msg = "mmal_port_format_commit(CAPTURE)";
-			if ((status = mmal_port_format_commit(port)) == MMAL_SUCCESS)
-				{
-				msg = "mmal_component_enable";
-				status = mmal_component_enable(camera.component);
-				}
-			}
-		}
-
-	if (status != MMAL_SUCCESS)
-		{
-		log_printf("camera_component_create: %s failed. Status: %s\n",
-						msg, mmal_status[status]);
-		mmal_component_destroy(camera.component);
+		/* motion_frame, the OSD and the mp4 sizes are made for the asked sizes */
+		log_printf("camera gives %dx%d / %dx%d instead of %dx%d / %dx%d\n",
+				cam_config.video_width, cam_config.video_height,
+				cam_config.lores_width, cam_config.lores_height,
+				pikrellcam.camera_config.video_width, pikrellcam.camera_config.video_height,
+				pikrellcam.mjpeg_width, pikrellcam.mjpeg_height);
+		cam_stop();
 		return FALSE;
 		}
 
+	if (!mjpeg_thread_started)
+		{
+		if (pthread_create(&mjpeg_thread, NULL, mjpeg_thread_func, NULL) != 0)
+			{
+			log_printf("mjpeg thread create failed\n");
+			cam_stop();
+			return FALSE;
+			}
+		mjpeg_thread_started = TRUE;
+		}
+
+	memset(&h264, 0, sizeof(h264));
+	h264.width = cam_config.video_width;
+	h264.height = cam_config.video_height;
+	h264.stride = cam_config.main_stride;
+	h264.fps = pikrellcam.camera_adjust.video_fps;
+	h264.bitrate = pikrellcam.camera_adjust.video_bitrate;
+	h264.n_slots = cam_config.n_buffers;
+	h264.inline_vectors = TRUE;
+	if (h264_start(&h264, video_h264_data, video_motion_vectors, h264_input_done) < 0)
+		{
+		cam_stop();
+		return FALSE;
+		}
+	camera_running = TRUE;
+	if (!exit_handler_set)
+		{
+		atexit(camera_destroy_at_exit);
+		exit_handler_set = TRUE;
+		}
 	return TRUE;
 	}
 
-  /* A jpeg encoder should have a non NULL src_port argument if the input to
-  |  the encoder will be callback connected to the src_port.  If it will be
-  |  tunnel connected, this src_port should be NULL.
-  */
-boolean
-jpeg_encoder_create(char *name, CameraObject *encoder,
-							MMAL_PORT_T *src_port, int quality)
-	{
-	MMAL_PORT_T		*in_port, *out_port;
-	MMAL_STATUS_T	status;
-	char			*msg = "mmal_component_create";
-
-	encoder->name = name;
-	status = mmal_component_create(MMAL_COMPONENT_DEFAULT_IMAGE_ENCODER,
-						&encoder->component);
-	if (status == MMAL_SUCCESS)
-		{
-		in_port = encoder->component->input[0];
-		out_port = encoder->component->output[0];
-
-		if (src_port)
-			{
-			/* The jpeg encoder input will be fed buffers in an ARM side
-			|  callback, so ensure port formats will match.
-			*/
-			mmal_format_copy(in_port->format, src_port->format);
-			in_port->buffer_size = src_port->buffer_size;
-			if (!strcmp(name, "mjpeg_encoder"))
-				in_port->buffer_num = N_MJPEG_ENCODER_INPUT_BUFFERS;
-			msg = "mmal_port_format_commit(in_port)";
-			status = mmal_port_format_commit(in_port);
-			}
-		if (status == MMAL_SUCCESS)
-			{
-			out_port->buffer_num =
-					MAX(out_port->buffer_num_recommended,
-						out_port->buffer_num_min);
-			out_port->buffer_size =
-					MAX(out_port->buffer_size_recommended,
-						out_port->buffer_size_min);
-
-			mmal_format_copy(out_port->format, in_port->format);
-			out_port->format->encoding = MMAL_ENCODING_JPEG;
-
-			msg = "mmal_port_format_commit(out_port)";
-			if ((status = mmal_port_format_commit(out_port)) == MMAL_SUCCESS)
-				{
-				mmal_port_parameter_set_uint32(out_port,
-								MMAL_PARAMETER_JPEG_Q_FACTOR, quality);
-				msg = "mmal_component_enable";
-				status = mmal_component_enable(encoder->component);
-				}
-			}
-		}
-	return component_create_check(encoder, status, msg);
-	}
-
-  /* A h264 encoder should have a non NULL src_port argument if the input to
-  |  the encoder will be callback connected to the src_port.  If it will be
-  |  tunnel connected, src_port should be NULL.
-  */
-boolean
-h264_encoder_create(char *name, CameraObject *encoder, MMAL_PORT_T *src_port)
-	{
-	MMAL_PORT_T		*in_port, *out_port;
-	MMAL_STATUS_T	status;
-	char			*msg = "mmal_component_create";
-
-	encoder->name = name;
-	if ((status = mmal_component_create(MMAL_COMPONENT_DEFAULT_VIDEO_ENCODER,
-					&encoder->component)) == MMAL_SUCCESS)
-		{
-		in_port = encoder->component->input[0];
-		out_port = encoder->component->output[0];
-
-		if (src_port)
-			{
-			/* The h264 encoder input will be fed buffers in an ARM side
-			|  callback, so ensure port formats will match.
-			*/
-			mmal_format_copy(in_port->format, src_port->format);
-			in_port->buffer_size = src_port->buffer_size;
-			msg = "mmal_port_format_commit(in_port)";
-			status = mmal_port_format_commit(in_port);
-			}
-		if (status == MMAL_SUCCESS)
-			{
-			out_port->buffer_num =
-					MAX(out_port->buffer_num_recommended,
-						out_port->buffer_num_min);
-			out_port->buffer_size =
-					MAX(out_port->buffer_size_recommended,
-						out_port->buffer_size_min);
-
-			mmal_format_copy(out_port->format, in_port->format);
-			out_port->format->encoding = MMAL_ENCODING_H264;
-			out_port->format->bitrate = pikrellcam.camera_adjust.video_bitrate;
-			out_port->format->es->video.frame_rate.num = 0;	/* why? */
-			out_port->format->es->video.frame_rate.den = 1;
-
-			/* Enable inline motion vectors
-			*/
-			mmal_port_parameter_set_boolean(out_port,
-					MMAL_PARAMETER_VIDEO_ENCODE_INLINE_VECTORS, MMAL_TRUE);
-
-			msg = "mmal_port_format_commit";
-			if ((status = mmal_port_format_commit(out_port)) == MMAL_SUCCESS)
-				{
-				msg = "mmal_component_enable";
-				status = mmal_component_enable(encoder->component);
-				}
-			}
-		/* Will be component enabled/disabled on demand */
-		}
-	return component_create_check(encoder, status, msg);
-	}
-
-  /* Connect a component output[portnum] to a components input[0] using
-  |  TUNNELLING to keep processing within the GPU (no callbacks to the
-  |  ARM for these connections).
-  */
-boolean
-ports_tunnel_connect(CameraObject *out, int port_num, CameraObject *in)
-	{
-	MMAL_PORT_T			*out_port, *in_port;
-	MMAL_CONNECTION_T	*connection = NULL;
-	MMAL_STATUS_T		status;
-	char				*msg = "mmal_connection_create";
-	boolean				result = TRUE;
-
-	if (!out->component || !in->component)
-		return FALSE;
-	out_port = out->component->output[port_num];
-	in_port =  in->component->input[0];
-
-	if ((status = mmal_connection_create(&connection, out_port, in_port,
-					  MMAL_CONNECTION_FLAG_ALLOCATION_ON_INPUT
-					| MMAL_CONNECTION_FLAG_TUNNELLING))  == MMAL_SUCCESS)
-		{
-		msg = "mmal_connection_enable";
-		status = mmal_connection_enable(connection);
-		}
-	if (status != MMAL_SUCCESS)
-		{
-		if (connection)
-			mmal_connection_destroy(connection);
-		connection = NULL;
-		result = FALSE;
-		log_printf("ports_tunnel_connect %s_out->%s_in: %s failed.  Status %s\n",
-						out->name, in->name, msg, mmal_status[status]);
-		}
-	in->input_connection = connection;
-	return result;
-	}
-
-  /* On an input port callback we just release the buffer which puts it
-  |  back into its pool.
+  /* Any exit() once the camera runs: stop encoder and camera before the C++
+  |  static destructors (registered before main, so they run after this) tear
+  |  down libcamera's camera manager; with the camera streaming that hung.
   */
 static void
-input_buffer_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buffer)
+camera_destroy_at_exit(void)
 	{
-	mmal_buffer_header_release(buffer);
-	}
-
-  /* Connect two mmal components which will transer data via an ARM callback.
-  |  A components output data may be processed or altered before being
-  |  passed to a components input port.  The camera out object will be passed
-  |  as userdata to the callback as it must have the callback_port_in and
-  |  callback_pool_in values.
-  */
-boolean
-ports_callback_connect(CameraObject *out, int port_num,
-			CameraObject *in, void callback())
-	{
-	MMAL_PORT_T		*callback_port_in;
-	MMAL_STATUS_T	status;
-	boolean			result;
-
-	if (!out->component || !in->component)
-		return FALSE;
-	callback_port_in = in->component->input[0];
-
-	/* Create the buffer pool and queue for the input port the callback
-	|  will send buffers to after processing. Input port is likely an encoder.
-	*/
-	out->callback_port_in = callback_port_in;
-	out->callback_pool_in = mmal_port_pool_create(callback_port_in,
-						callback_port_in->buffer_num, callback_port_in->buffer_size);
-
-	if ((status = mmal_port_enable(callback_port_in, input_buffer_callback))
-					!= MMAL_SUCCESS)
-		{
-		log_printf(
-			"ports_callback_connect %s: mmal_port_enable failed.  Status %s\n",
-                        in->name, mmal_status[status]);
-		result = FALSE;
-		}
-	else
-		result = out_port_callback(out, port_num, callback);
-
-	return result;
+	camera_destroy();
 	}
 
 void
-camera_object_destroy(CameraObject *obj)
+camera_destroy(void)
 	{
-	if (!obj || !obj->component)
-		return;
-
-	if (obj->input_connection)
-		mmal_connection_destroy(obj->input_connection);
-
-	if (obj->port_out && obj->port_out->is_enabled)
-		mmal_port_disable(obj->port_out);
-	if (obj->pool_out)
-		mmal_port_pool_destroy(obj->port_out, obj->pool_out);
-
-	mmal_component_disable(obj->component);
-
-	/* If this object created a buffer pool for sending data to another
-	|  camera object input via a callback. Eg resizer.
-	*/
-	if (obj->callback_port_in && obj->callback_port_in->is_enabled)
-		mmal_port_disable(obj->callback_port_in);
-	if (obj->callback_pool_in)
-		mmal_port_pool_destroy(obj->callback_port_in, obj->callback_pool_in);
-
-	mmal_component_destroy(obj->component);
-
-	memset(obj, 0, sizeof(CameraObject));
+	camera_running = FALSE;
+	still_frame_wanted = FALSE;
+	h264_stop();		/* gives every frame it holds back first */
+	cam_stop();
 	}

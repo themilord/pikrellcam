@@ -187,19 +187,30 @@ annotate_string_remove(char *id)
 void
 camera_start(void)
 	{
-	MMAL_STATUS_T status;
 	char          *cmd;
 
 	motion_init();
 	video_circular_buffer_init();
 	audio_circular_buffer_init();
 
+	/* The preview (lores stream) size: a multiple of 16 as the MMAL resizer had */
+	pikrellcam.mjpeg_height = pikrellcam.mjpeg_width *
+					pikrellcam.camera_config.video_height / pikrellcam.camera_config.video_width;
+	pikrellcam.mjpeg_width &= ~0xf;
+	pikrellcam.mjpeg_height &= ~0xf;
+
+	/* ====== The camera and its frame paths (mmalcam.c) ====== :
+	|  main  --(annotate)--> h264 encoder --> video circular buffer, motion vectors
+	|        --> stills and timelapse jpegs (on request)
+	|  lores --(draws on frame)--> jpeg --> stream mjpeg.jpg
+	*/
 	if (!camera_create())
 		{
 		pikrellcam.verbose = TRUE;
 		log_printf("Failed to start the camera.  Possible causes:\n");
 		log_printf("   Another program is using the camera.\n");
 		log_printf("   Camera ribbon cable connection problem.\n");
+		log_printf("   No camera_auto_detect=1 (or the sensor's dtoverlay) in config.txt.\n");
 		fprintf(stderr, "See /tmp/pikrellcam.log for an error message.\n");
 		asprintf(&cmd, "cp %s/www/images/camera-error.jpg %s",
 				pikrellcam.install_dir, pikrellcam.mjpeg_filename);
@@ -207,54 +218,7 @@ camera_start(void)
 		exit(1);
 		}
 
-	/* ====== Create the camera preview port path ====== :
-	|  preview --(tunnel)--> resizer --> I420_callback --> jpeg_encoder --> mjpeg_callback
-	|                                   (draws on frame)                   (writes stream mjpeg.jpg)
-	*/
-	pikrellcam.mjpeg_height = pikrellcam.mjpeg_width *
-					pikrellcam.camera_config.video_height / pikrellcam.camera_config.video_width;
-	pikrellcam.mjpeg_width &= ~0xf;		/* Make resize multiple of 16 */
-	pikrellcam.mjpeg_height &= ~0xf;
-	resizer_create("stream_resizer", &stream_resizer,
-							camera.component->output[CAMERA_PREVIEW_PORT],
-							pikrellcam.mjpeg_width, pikrellcam.mjpeg_height);
-	ports_tunnel_connect(&camera, CAMERA_PREVIEW_PORT, &stream_resizer);
-	jpeg_encoder_create("mjpeg_encoder", &mjpeg_encoder,
-					stream_resizer.component->output[0], pikrellcam.mjpeg_quality);
-	ports_callback_connect(&stream_resizer, 0, &mjpeg_encoder,
-					I420_video_callback);
-	out_port_callback(&mjpeg_encoder, 0, mjpeg_callback);
-
-
-	/* ====== Create the camera still port path ====== :
-	|  camera_capture --(tunnel)--> jpeg_encoder --> still_jpeg__callback
-	|                                               (writes stills and timelapse jpegs)
-	*/
-	jpeg_encoder_create("still_jpeg_encoder", &still_jpeg_encoder,
-					NULL, pikrellcam.camera_adjust.still_quality);
-	ports_tunnel_connect(&camera, CAMERA_CAPTURE_PORT, &still_jpeg_encoder);
-	out_port_callback(&still_jpeg_encoder, 0, still_jpeg_callback);
-
-
-	/* ====== Create the camera video port path ====== :
-	|  camera_video--(tunnel)-->h264 encoder-->video_h264_encoder_callback
-	|                                         (writes data into video circular buffer)
-	|                                         (records video / checks motion vectors)
-	|                                         (schedules mjpeg.jpg copy into previews)
-	*/
-	h264_encoder_create("video_h264_encoder", &video_h264_encoder, NULL);
-	ports_tunnel_connect(&camera, CAMERA_VIDEO_PORT, &video_h264_encoder);
-	out_port_callback(&video_h264_encoder, 0, video_h264_encoder_callback);
-
 	time(&pikrellcam.t_start);
-
-	/* Turn on the video stream. It free runs into the video circular buffer.
-	*/
-	if ((status = mmal_port_parameter_set_boolean(
-				camera.component->output[CAMERA_VIDEO_PORT],
-				MMAL_PARAMETER_CAPTURE, 1)) != MMAL_SUCCESS)
-		log_printf("Video capture startup failed. Status %s\n",
-					mmal_status[status]);
 
 	/* With everything created and running, set the config'ed camera params.
 	*/
@@ -270,14 +234,7 @@ camera_start(void)
 void
 camera_stop(void)
 	{
-	mmal_port_parameter_set_boolean(camera.component->output[CAMERA_VIDEO_PORT],
-				MMAL_PARAMETER_CAPTURE, 0);
-
-	camera_object_destroy(&video_h264_encoder);
-	camera_object_destroy(&still_jpeg_encoder);
-	camera_object_destroy(&stream_resizer);
-	camera_object_destroy(&mjpeg_encoder);
-	camera_object_destroy(&camera);
+	camera_destroy();
 	}
 
 void
@@ -300,7 +257,6 @@ still_capture(char *fname, boolean motion_still)
 	{
 	Event			*event;
 	int				n;
-	MMAL_STATUS_T	status;
 	boolean			result = FALSE;
 
 	/* timelapse_shapshot() also uses the still_jpeg_encoder, so wait if busy.
@@ -322,14 +278,11 @@ still_capture(char *fname, boolean motion_still)
 		log_printf("Could not create still file %s.  %m\n", fname);
 	else
 		{
-		if ((status = mmal_port_parameter_set_boolean(
-						camera.component->output[CAMERA_CAPTURE_PORT],
-						MMAL_PARAMETER_CAPTURE, 1)) != MMAL_SUCCESS)
+		if (!still_frame_capture())
 			{
 			fclose(still_jpeg_encoder.file);
 			still_jpeg_encoder.file = NULL;
-			log_printf("Still capture startup failed. Status %s\n",
-						mmal_status[status]);
+			log_printf("Still capture startup failed: camera not running\n");
 			}
 		else
 			{
@@ -361,7 +314,6 @@ timelapse_capture(void)
 	{
 	char			*path, seq_buf[12], series_buf[12];
 	int				n, nd;
-	MMAL_STATUS_T	status;
 
 	if (time_lapse.on_hold)
 		return;
@@ -393,17 +345,14 @@ timelapse_capture(void)
 		{
 		dup_string(&pikrellcam.timelapse_jpeg_last, path);
 		pikrellcam.timelapse_capture_event = TRUE;
-		if ((status = mmal_port_parameter_set_boolean(
-						camera.component->output[CAMERA_CAPTURE_PORT],
-						MMAL_PARAMETER_CAPTURE, 1)) != MMAL_SUCCESS)
+		if (!still_frame_capture())
 			{
 			fclose(still_jpeg_encoder.file);
 			unlink(path);
 			still_jpeg_encoder.file = NULL;
 			dup_string(&pikrellcam.timelapse_jpeg_last, "failed");
 			pikrellcam.timelapse_capture_event = FALSE;
-			log_printf("Timelapse capture startup failed. Status %s\n",
-						mmal_status[status]);
+			log_printf("Timelapse capture startup failed: camera not running\n");
 			}
 		else
 			{
@@ -853,8 +802,13 @@ video_record_stop(VideoCircularBuffer *vcb)
 			converting_file = (vcb->state & VCB_STATE_LOOP_RECORD)
 				? pikrellcam.loop_converting : pikrellcam.video_converting;
 
+			/* Debian 13 has no gpac (MP4Box): ffmpeg puts the h264 and mp3
+			|  into the mp4 without encoding again (-c copy). The input -r is
+			|  what MP4Box's -fps was: it wins over the SPS timing of the
+			|  encoder (-framerate does not, checked with ffmpeg 7.1).
+			*/
 			if (pikrellcam.audio_pathname)
-				asprintf(&add_mp3, "-add %s", pikrellcam.audio_pathname);
+				asprintf(&add_mp3, "-i %s", pikrellcam.audio_pathname);
 
 			if (   (vcb->state & VCB_STATE_MANUAL_RECORD)
 			    || (vcb->state & VCB_STATE_LOOP_RECORD)
@@ -863,20 +817,16 @@ video_record_stop(VideoCircularBuffer *vcb)
 			         && mf->fifo_detects == 0
 			        )
 			   )
-				asprintf(&add_h264, "-fps %.3f -add %s",
+				asprintf(&add_h264, "-f h264 -r %.3f -i %s",
 						(float) encode_fps, pikrellcam.video_h264);
 
 			asprintf(&cmd,
-//					"nice -n 5 MP4Box %s -tmp %s -fps %.3f -add %s %s %s %s "
-					"nice -n 5 MP4Box %s -tmp %s %s %s %s %s "
+					"nice -n 5 ffmpeg -nostdin -y -loglevel %s %s %s -c copy %s %s "
 					"&& rm -f %s %s; "			// && rm h264 mp3;
 					"rm -f %s; "				// rm converting;
 					"%s",						// record_end_cmd or ""
 
-					pikrellcam.verbose ? "" : "-quiet",	// MP4Box
-					tmp_dir,
-//					(float) encode_fps,
-//					pikrellcam.video_h264,
+					pikrellcam.verbose ? "info" : "error",	// ffmpeg
 					add_h264 ? add_h264 : "",
 					add_mp3 ? add_mp3 : "",
 					pikrellcam.video_pathname,
@@ -1076,12 +1026,20 @@ pikrellcam_cleanup(void)
 		fclose(acb->mp3_file);
 	acb->mp3_file = NULL;
 
-	if (pikrellcam.audio_pathname)
-		unlink(pikrellcam.audio_pathname);
-	if (pikrellcam.video_h264)
-		unlink(pikrellcam.video_h264);
-	unlink(pikrellcam.loop_converting);
-	unlink(pikrellcam.video_converting);
+	/* Only an unfinished recording is deleted. After a record stop these
+	|  still name the finished files that the background ffmpeg is converting:
+	|  quitting a few seconds after a recording deleted it before ffmpeg had
+	|  opened it, and the video was lost (Pi Zero W, 2026-11-29). */
+	if (vcb->state & (VCB_STATE_MOTION | VCB_STATE_MANUAL
+	                  | VCB_STATE_LOOP_RECORD_START | VCB_STATE_LOOP_RECORD))
+		{
+		if (pikrellcam.audio_pathname)
+			unlink(pikrellcam.audio_pathname);
+		if (pikrellcam.video_h264)
+			unlink(pikrellcam.video_h264);
+		unlink(pikrellcam.loop_converting);
+		unlink(pikrellcam.video_converting);
+		}
 	if (pikrellcam.preview_pathname)
 		unlink(pikrellcam.preview_pathname);
 	vcb->state = VCB_STATE_NONE;
@@ -1091,13 +1049,33 @@ pikrellcam_cleanup(void)
 	pthread_mutex_unlock(&acb->mutex);
 	}
 
+  /* SIGINT / SIGTERM: only noted here, the main loop quits (quit_check()).
+  |  The cleanup takes the video and audio buffer mutexes; in the handler it
+  |  deadlocked when the signal came to a thread holding one (encoder,
+  |  libcamera, audio threads): systemctl stop hung (2026-11-29).
+  */
+static volatile sig_atomic_t	quit_signal;
+
 static void
 signal_quit(int sig)
 	{
+	quit_signal = sig;
+	}
+
+static void
+quit_check(void)
+	{
+	if (!quit_signal)
+		return;
 	pikrellcam_cleanup();
 	display_quit();
 	log_printf("quit signal received - exiting!\n");
-	exit(0);
+	/* Stop encoder and camera through libcamera first: left to the kernel
+	|  at process exit, the ISP driver's buffer cleanup oopsed (NULL pointer in
+	|  mmal_vchi_buffer_cleanup from bcm2835_isp_buffer_cleanup, Pi Zero W,
+	|  kernel 6.18.60). Then _exit(), not exit(): no C++ static destructors. */
+	camera_destroy();
+	_exit(0);
 	}
 
 
@@ -2002,7 +1980,6 @@ main(int argc, char *argv[])
 	else
 		log_start(TRUE, TRUE, TRUE);
 
-	bcm_host_init();
 	if (!homedir)
 		homedir = getpwuid(geteuid())->pw_dir;
 	if (!homedir)
@@ -2221,6 +2198,7 @@ main(int argc, char *argv[])
 			usleep(t_usleep + 1);
 			}
 		time(&pikrellcam.t_now);
+		quit_check();
 
 		event_process();
 		multicast_recv();
